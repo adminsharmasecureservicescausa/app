@@ -1,10 +1,10 @@
-from flask import g
 from http import HTTPStatus
 from random import Random
 
+from app import config
 from app.extensions import limiter
-from tests.utils import login
 from tests.conftest import app as test_app
+from tests.utils import fix_rate_limit_after_request, login
 
 # IMPORTANT NOTICE
 # ----------------
@@ -21,7 +21,7 @@ _MAX_PER_MINUTE = 3
     _ENDPOINT,
     methods=["GET"],
 )
-@limiter.limit(f"{_MAX_PER_MINUTE}/minute")
+@limiter.limit(f"{_MAX_PER_MINUTE}/hour")
 def rate_limited_endpoint_1():
     return "Working", HTTPStatus.OK
 
@@ -32,15 +32,12 @@ def random_ip() -> str:
     return ".".join(octets)
 
 
-def fix_rate_limit_after_request():
-    g._rate_limiting_complete = False
-
-
 def request_headers(source_ip: str) -> dict:
     return {"X-Forwarded-For": source_ip}
 
 
 def test_rate_limit_limits_by_source_ip(flask_client):
+    config.DISABLE_RATE_LIMIT = False
     source_ip = random_ip()
 
     for _ in range(_MAX_PER_MINUTE):
@@ -59,6 +56,7 @@ def test_rate_limit_limits_by_source_ip(flask_client):
 
 
 def test_rate_limit_limits_by_user_id(flask_client):
+    config.DISABLE_RATE_LIMIT = False
     # Login with a user
     login(flask_client)
     fix_rate_limit_after_request()
@@ -75,6 +73,7 @@ def test_rate_limit_limits_by_user_id(flask_client):
 
 
 def test_rate_limit_limits_by_user_id_ignoring_ip(flask_client):
+    config.DISABLE_RATE_LIMIT = False
     source_ip = random_ip()
 
     # Login with a user
@@ -92,7 +91,8 @@ def test_rate_limit_limits_by_user_id_ignoring_ip(flask_client):
     assert res.status_code == HTTPStatus.TOO_MANY_REQUESTS
 
     # Log out
-    flask_client.cookie_jar.clear()
+    # werkzeug >= 2.3 has no public API to clear every cookie
+    flask_client._cookies.clear()
 
     # Log in with another user
     login(flask_client)

@@ -71,7 +71,7 @@ class ErrContactErrorUpgradeNeeded(SLException):
     """raised when user cannot create a contact because the plan doesn't allow it"""
 
     def error_for_user(self) -> str:
-        return f"Please upgrade to premium to create reverse-alias"
+        return "Please upgrade to premium to create reverse-alias"
 
 
 class ErrAddressInvalid(SLException):
@@ -82,6 +82,14 @@ class ErrAddressInvalid(SLException):
 
     def error_for_user(self) -> str:
         return f"{self.address} is not a valid email address"
+
+
+class InvalidContactEmailError(SLException):
+    def __init__(self, website_email: str):  # noqa: F821
+        self.website_email = website_email
+
+    def error_for_user(self) -> str:
+        return f"Cannot create contact with invalid email {self.website_email}"
 
 
 class ErrContactAlreadyExists(SLException):
@@ -108,3 +116,36 @@ class AccountAlreadyLinkedToAnotherPartnerException(LinkException):
 class AccountAlreadyLinkedToAnotherUserException(LinkException):
     def __init__(self):
         super().__init__("This account is linked to another user")
+
+
+class EmailNotAllowed(LinkException):
+    def __init__(self):
+        super().__init__(
+            "The email used by this account is not allowed to be used for aliases"
+        )
+
+
+class AccountIsUsingAliasAsEmail(LinkException):
+    def __init__(self):
+        super().__init__("Your account has an alias as it's email address")
+
+
+class ProtonAccountNotVerified(LinkException):
+    def __init__(self):
+        super().__init__(
+            "The Proton account you are trying to use has not been verified"
+        )
+
+
+class AliasDomainForbidden(SLException):
+    """raised when trying to create an alias on a domain that belongs to another user"""
+
+    def error_for_user(self) -> str:
+        return "You cannot create aliases on this domain"
+
+
+class CannotCreateAliasQuotaExceeded(SLException):
+    """raised when an alias cannot be created because there is no quota left"""
+
+    def __init__(self):
+        super().__init__("You cannot create more aliases")

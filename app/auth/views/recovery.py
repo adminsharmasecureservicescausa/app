@@ -1,4 +1,5 @@
 import arrow
+import uuid
 from flask import request, render_template, redirect, url_for, flash, session, g
 from flask_login import login_user
 from flask_wtf import FlaskForm
@@ -42,7 +43,7 @@ def recovery_route():
 
     if recovery_form.validate_on_submit():
         code = recovery_form.code.data
-        recovery_code = RecoveryCode.get_by(user_id=user.id, code=code)
+        recovery_code = RecoveryCode.find_by_user_code(user, code)
 
         if recovery_code:
             if recovery_code.used:
@@ -52,8 +53,10 @@ def recovery_route():
             else:
                 del session[MFA_USER_ID]
 
+                # Rotate session ID to prevent session fixation
+                session.session_id = str(uuid.uuid4())
                 login_user(user)
-                flash(f"Welcome back!", "success")
+                flash("Welcome back!", "success")
 
                 recovery_code.used = True
                 recovery_code.used_at = arrow.now()

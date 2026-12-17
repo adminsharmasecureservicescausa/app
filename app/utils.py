@@ -1,11 +1,12 @@
 import re
 import secrets
 import string
-import time
 import urllib.parse
 from functools import wraps
 from typing import List, Optional
 
+import time
+from flask_wtf import FlaskForm
 from unidecode import unidecode
 
 from .config import WORDS_FILE_PATH, ALLOWED_REDIRECT_DOMAINS
@@ -24,11 +25,17 @@ def word_exist(word):
     return word in _words
 
 
-def random_words():
+def random_words(words: int = 2, numbers: int = 0):
     """Generate a random words. Used to generate user-facing string, for ex email addresses"""
     # nb_words = random.randint(2, 3)
-    nb_words = 2
-    return "_".join([secrets.choice(_words) for i in range(nb_words)])
+    fields = [secrets.choice(_words) for i in range(words)]
+
+    if numbers > 0:
+        digits = [n for n in range(10)]
+        suffix = "".join([str(secrets.choice(digits)) for i in range(numbers)])
+        return "_".join(fields) + suffix
+    else:
+        return "_".join(fields)
 
 
 def random_string(length=10, include_digits=False):
@@ -38,15 +45,6 @@ def random_string(length=10, include_digits=False):
         letters += string.digits
 
     return "".join(secrets.choice(letters) for _ in range(length))
-
-
-def convert_to_id(s: str):
-    """convert a string to id-like: remove space, remove special accent"""
-    s = s.replace(" ", "")
-    s = s.lower()
-    s = unidecode(s)
-
-    return s
 
 
 _ALLOWED_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-."
@@ -64,8 +62,42 @@ def convert_to_alphanumeric(s: str) -> str:
     return "".join(ret)
 
 
+def convert_to_id(s: str):
+    """convert a string to id-like: remove space, remove special accent"""
+    s = s.lower()
+    s = unidecode(s)
+    s = s.replace(" ", "")
+
+    return convert_to_alphanumeric(s)[:64]
+
+
 def encode_url(url):
     return urllib.parse.quote(url, safe="")
+
+
+def canonicalize_email(email_address: str) -> str:
+    email_address = sanitize_email(email_address)
+    parts = email_address.split("@")
+    if len(parts) != 2:
+        return ""
+    domain = parts[1]
+    if domain not in (
+        "googlemail.com",
+        "gmail.com",
+        "protonmail.com",
+        "proton.me",
+        "pm.me",
+    ):
+        return email_address
+    first = parts[0]
+    try:
+        plus_idx = first.index("+")
+        first = first[:plus_idx]
+    except ValueError:
+        # No + in the email
+        pass
+    first = first.replace(".", "")
+    return f"{first}@{parts[1]}".lower().strip()
 
 
 def sanitize_email(email_address: str, not_lower=False) -> str:
@@ -73,7 +105,7 @@ def sanitize_email(email_address: str, not_lower=False) -> str:
         email_address = email_address.strip().replace(" ", "").replace("\n", " ")
         if not not_lower:
             email_address = email_address.lower()
-    return email_address
+    return email_address.replace("\u200f", "")
 
 
 class NextUrlSanitizer:
@@ -111,6 +143,30 @@ def sanitize_scheme(scheme: Optional[str]) -> Optional[str]:
     return None
 
 
+# query string parameters that must never reach the logs in clear
+_SENSITIVE_QUERY_ARGS = {
+    "access_token",
+    "api_key",
+    "client_secret",
+    "code",
+    "password",
+    "refresh_token",
+    "token",
+}
+
+_REDACTED = "[redacted]"
+
+
+def redact_query_args(args) -> dict:
+    """Turn a request query string into a loggable dict, hiding secret values"""
+    return {
+        key: [_REDACTED] * len(values)
+        if key.lower() in _SENSITIVE_QUERY_ARGS
+        else values
+        for key, values in args.lists()
+    }
+
+
 def query2str(query):
     """Useful utility method to print out a SQLAlchemy query"""
     return query.statement.compile(compile_kwargs={"literal_binds": True})
@@ -126,3 +182,7 @@ def debug_info(func):
         return ret
 
     return wrap
+
+
+class CSRFValidationForm(FlaskForm):
+    pass

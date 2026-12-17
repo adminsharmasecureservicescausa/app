@@ -3,11 +3,11 @@ from requests_oauthlib import OAuth2Session
 
 from app import s3
 from app.auth.base import auth_bp
-from app.config import URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
+from app.config import URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, google_enabled
 from app.db import Session
 from app.log import LOG
 from app.models import User, File, SocialAuth
-from app.utils import random_string, sanitize_email
+from app.utils import random_string, sanitize_email, sanitize_next_url
 from .login_utils import after_login
 
 _authorization_base_url = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -26,10 +26,13 @@ _redirect_uri = URL + "/auth/google/callback"
 
 @auth_bp.route("/google/login")
 def google_login():
+    if not google_enabled():
+        return redirect(url_for("auth.login"))
+
     # to avoid flask-login displaying the login error message
     session.pop("_flashes", None)
 
-    next_url = request.args.get("next")
+    next_url = sanitize_next_url(request.args.get("next"))
 
     # Google does not allow to append param to redirect_url
     # we need to pass the next url by session
@@ -46,6 +49,9 @@ def google_login():
 
 @auth_bp.route("/google/callback")
 def google_callback():
+    if not google_enabled():
+        return redirect(url_for("auth.login"))
+
     # user clicks on cancel
     if "error" in request.args:
         flash("please use another sign in method then", "warning")

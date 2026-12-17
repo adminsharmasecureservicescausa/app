@@ -1,15 +1,27 @@
 from typing import List, Optional
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, parse_qsl
 
 import pytest
+from werkzeug.datastructures import MultiDict
 
 from app.config import ALLOWED_REDIRECT_DOMAINS
-from app.utils import random_string, random_words, sanitize_next_url
+from app.utils import (
+    random_string,
+    random_words,
+    redact_query_args,
+    sanitize_next_url,
+    canonicalize_email,
+)
 
 
 def test_random_words():
     s = random_words()
-    assert len(s) > 0
+    assert s.find("_") > 0
+    assert s.count("_") == 1
+    assert len(s) > 3
+    s = random_words(2, 3)
+    assert s.count("_") == 1
+    assert s[-1] in (str(i) for i in range(10))
 
 
 def test_random_string():
@@ -59,3 +71,31 @@ def test_parse_querystring():
         assert len(res) == len(expected)
         for k, v in expected.items():
             assert res[k] == v
+
+
+def canonicalize_email_cases():
+    for domain in ("gmail.com", "protonmail.com", "proton.me", "pm.me"):
+        yield (f"a@{domain}", f"a@{domain}")
+        yield (f"a.b@{domain}", f"ab@{domain}")
+        yield (f"a.b+c@{domain}", f"ab@{domain}")
+        yield ("a.b+c@other.com", "a.b+c@other.com")
+
+
+@pytest.mark.parametrize("dirty,clean", canonicalize_email_cases())
+def test_canonicalize_email(dirty: str, clean: str):
+    assert canonicalize_email(dirty) == clean
+
+
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        ("a=b", {"a": ["b"]}),
+        ("access_token=secret", {"access_token": ["[redacted]"]}),
+        ("Access_Token=secret", {"Access_Token": ["[redacted]"]}),
+        ("code=secret&state=xyz", {"code": ["[redacted]"], "state": ["xyz"]}),
+        ("token=a&token=b", {"token": ["[redacted]", "[redacted]"]}),
+        ("", {}),
+    ],
+)
+def test_redact_query_args(query: str, expected: dict):
+    assert redact_query_args(MultiDict(parse_qsl(query))) == expected
