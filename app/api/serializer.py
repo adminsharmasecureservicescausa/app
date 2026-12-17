@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 from arrow import Arrow
 from sqlalchemy import or_, func, case, and_
@@ -42,7 +42,7 @@ def serialize_alias_info(alias_info: AliasInfo) -> dict:
         "id": alias_info.alias.id,
         "email": alias_info.alias.email,
         "creation_date": alias_info.alias.created_at.format(),
-        "creation_timestamp": alias_info.alias.created_at.timestamp,
+        "creation_timestamp": alias_info.alias.created_at.int_timestamp,
         "enabled": alias_info.alias.enabled,
         "note": alias_info.alias.note,
         # activity
@@ -58,7 +58,7 @@ def serialize_alias_info_v2(alias_info: AliasInfo) -> dict:
         "id": alias_info.alias.id,
         "email": alias_info.alias.email,
         "creation_date": alias_info.alias.created_at.format(),
-        "creation_timestamp": alias_info.alias.created_at.timestamp,
+        "creation_timestamp": alias_info.alias.created_at.int_timestamp,
         "enabled": alias_info.alias.enabled,
         "note": alias_info.alias.note,
         "name": alias_info.alias.name,
@@ -82,7 +82,7 @@ def serialize_alias_info_v2(alias_info: AliasInfo) -> dict:
         contact = alias_info.latest_contact
         # latest activity
         res["latest_activity"] = {
-            "timestamp": email_log.created_at.timestamp,
+            "timestamp": email_log.created_at.int_timestamp,
             "action": email_log.get_action(),
             "contact": {
                 "email": contact.website_email,
@@ -97,7 +97,7 @@ def serialize_contact(contact: Contact, existed=False) -> dict:
     res = {
         "id": contact.id,
         "creation_date": contact.created_at.format(),
-        "creation_timestamp": contact.created_at.timestamp,
+        "creation_timestamp": contact.created_at.int_timestamp,
         "last_email_sent_date": None,
         "last_email_sent_timestamp": None,
         "contact": contact.website_email,
@@ -110,7 +110,7 @@ def serialize_contact(contact: Contact, existed=False) -> dict:
     email_log: EmailLog = contact.last_reply()
     if email_log:
         res["last_email_sent_date"] = email_log.created_at.format()
-        res["last_email_sent_timestamp"] = email_log.created_at.timestamp
+        res["last_email_sent_timestamp"] = email_log.created_at.int_timestamp
 
     return res
 
@@ -120,7 +120,7 @@ def get_alias_infos_with_pagination(user, page_id=0, query=None) -> [AliasInfo]:
     q = (
         Session.query(Alias)
         .options(joinedload(Alias.mailbox))
-        .filter(Alias.user_id == user.id)
+        .filter(Alias.user_id == user.id, Alias.delete_on == None)  # noqa: E711
         .order_by(Alias.created_at.desc())
     )
 
@@ -164,7 +164,11 @@ def get_alias_infos_with_pagination_v3(
 
     if mailbox_id:
         q = q.join(
-            AliasMailbox, Alias.id == AliasMailbox.alias_id, isouter=True
+            AliasMailbox,
+            and_(
+                Alias.id == AliasMailbox.alias_id, AliasMailbox.mailbox_id == mailbox_id
+            ),
+            isouter=True,
         ).filter(
             or_(Alias.mailbox_id == mailbox_id, AliasMailbox.mailbox_id == mailbox_id)
         )
@@ -191,20 +195,17 @@ def get_alias_infos_with_pagination_v3(
         q = q.order_by(Alias.email.desc())
     else:
         # default sorting
-        latest_activity = case(
-            [
-                (Alias.created_at > EmailLog.created_at, Alias.created_at),
-                (Alias.created_at < EmailLog.created_at, EmailLog.created_at),
-            ],
-            else_=Alias.created_at,
-        )
         q = q.order_by(Alias.pinned.desc())
-        q = q.order_by(latest_activity.desc())
+        q = q.order_by(func.greatest(Alias.created_at, EmailLog.created_at).desc())
 
-    q = list(q.limit(page_limit).offset(page_id * page_size))
+    q = q.limit(page_limit).offset(page_id * page_size)
+
+    rows = list(q)
+    activity = get_alias_activity_counts([alias.id for alias, _, _ in rows])
 
     ret = []
-    for alias, contact, email_log, nb_reply, nb_blocked, nb_forward in q:
+    for alias, contact, email_log in rows:
+        nb_reply, nb_blocked, nb_forward = activity.get(alias.id, (0, 0, 0))
         ret.append(
             AliasInfo(
                 alias=alias,
@@ -318,7 +319,10 @@ def get_alias_info_v3(user: User, alias_id: int) -> AliasInfo:
     q = construct_alias_query(user)
     q = q.filter(Alias.id == alias_id)
 
-    for alias, contact, email_log, nb_reply, nb_blocked, nb_forward in q:
+    for alias, contact, email_log in q:
+        nb_reply, nb_blocked, nb_forward = get_alias_activity_counts([alias.id]).get(
+            alias.id, (0, 0, 0)
+        )
         return AliasInfo(
             alias=alias,
             mailbox=alias.mailbox,
@@ -333,75 +337,57 @@ def get_alias_info_v3(user: User, alias_id: int) -> AliasInfo:
 
 
 def construct_alias_query(user: User):
-    # subquery on alias annotated with nb_reply, nb_blocked, nb_forward, max_created_at, latest_email_log_created_at
-    alias_activity_subquery = (
-        Session.query(
-            Alias.id,
-            func.sum(case([(EmailLog.is_reply, 1)], else_=0)).label("nb_reply"),
-            func.sum(
-                case(
-                    [(and_(EmailLog.is_reply.is_(False), EmailLog.blocked), 1)],
-                    else_=0,
-                )
-            ).label("nb_blocked"),
-            func.sum(
-                case(
-                    [
-                        (
-                            and_(
-                                EmailLog.is_reply.is_(False),
-                                EmailLog.blocked.is_(False),
-                            ),
-                            1,
-                        )
-                    ],
-                    else_=0,
-                )
-            ).label("nb_forward"),
-            func.max(EmailLog.created_at).label("latest_email_log_created_at"),
-        )
-        .join(EmailLog, Alias.id == EmailLog.alias_id, isouter=True)
-        .filter(Alias.user_id == user.id)
-        .group_by(Alias.id)
-        .subquery()
-    )
+    """Base query for the alias list: one row per alias as (Alias, Contact, EmailLog),
+    where EmailLog/Contact are the alias's latest activity (via alias.last_email_log_id).
 
-    alias_contact_subquery = (
-        Session.query(Alias.id, func.max(Contact.id).label("max_contact_id"))
-        .join(Contact, Alias.id == Contact.alias_id, isouter=True)
-        .filter(Alias.user_id == user.id)
-        .group_by(Alias.id)
-        .subquery()
-    )
-
+    The per-alias reply/block/forward counters are NOT computed here: aggregating them
+    in the same query forces Postgres to scan the email_log of *all* the user's aliases
+    before LIMIT/OFFSET is applied. Use get_alias_activity_counts() on the selected page.
+    """
     return (
-        Session.query(
-            Alias,
-            Contact,
-            EmailLog,
-            alias_activity_subquery.c.nb_reply,
-            alias_activity_subquery.c.nb_blocked,
-            alias_activity_subquery.c.nb_forward,
-        )
+        Session.query(Alias, Contact, EmailLog)
         .options(joinedload(Alias.hibp_breaches))
         .options(joinedload(Alias.custom_domain))
-        .join(Contact, Alias.id == Contact.alias_id, isouter=True)
-        .join(EmailLog, Contact.id == EmailLog.contact_id, isouter=True)
-        .filter(Alias.id == alias_activity_subquery.c.id)
-        .filter(Alias.id == alias_contact_subquery.c.id)
-        .filter(
-            or_(
-                EmailLog.created_at
-                == alias_activity_subquery.c.latest_email_log_created_at,
-                and_(
-                    # no email log yet for this alias
-                    alias_activity_subquery.c.latest_email_log_created_at.is_(None),
-                    # to make sure only 1 contact is returned in this case
-                    or_(
-                        Contact.id == alias_contact_subquery.c.max_contact_id,
-                        alias_contact_subquery.c.max_contact_id.is_(None),
-                    ),
-                ),
-            )
-        )
+        .join(EmailLog, Alias.last_email_log_id == EmailLog.id, isouter=True)
+        .join(Contact, EmailLog.contact_id == Contact.id, isouter=True)
+        .filter(Alias.user_id == user.id, Alias.delete_on == None)  # noqa: E711
     )
+
+
+def get_alias_activity_counts(alias_ids: List[int]) -> Dict[int, Tuple[int, int, int]]:
+    """Return {alias_id: (nb_reply, nb_blocked, nb_forward)} for the given aliases.
+    Aliases without any email log are absent from the result."""
+    if not alias_ids:
+        return {}
+
+    rows = (
+        Session.query(
+            EmailLog.alias_id,
+            func.sum(case((EmailLog.is_reply, 1), else_=0)),
+            func.sum(
+                case(
+                    (and_(EmailLog.is_reply.is_(False), EmailLog.blocked), 1),
+                    else_=0,
+                )
+            ),
+            func.sum(
+                case(
+                    (
+                        and_(
+                            EmailLog.is_reply.is_(False),
+                            EmailLog.blocked.is_(False),
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+        )
+        .filter(EmailLog.alias_id.in_(alias_ids))
+        .group_by(EmailLog.alias_id)
+    )
+
+    return {
+        alias_id: (int(nb_reply), int(nb_blocked), int(nb_forward))
+        for alias_id, nb_reply, nb_blocked, nb_forward in rows
+    }

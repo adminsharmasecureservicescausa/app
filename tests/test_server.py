@@ -1,9 +1,8 @@
-import arrow
+import pytest
 
-from app.db import Session
-from app.models import CoinbaseSubscription
-from server import handle_coinbase_event
-from tests.utils import create_new_user
+from app import metrics
+from app.config import EMAIL_DOMAIN
+from tests.metrics.utils import RecorderBackend
 
 
 def test_redirect_login_page(flask_client):
@@ -11,44 +10,31 @@ def test_redirect_login_page(flask_client):
 
     rv = flask_client.get("/")
     assert rv.status_code == 302
-    assert rv.location == "http://sl.test/auth/login"
+    assert rv.location == f"http://{EMAIL_DOMAIN}/auth/login"
 
 
-def test_coinbase_webhook(flask_client):
-    r = flask_client.post("/coinbase")
-    assert r.status_code == 400
+@pytest.fixture
+def recorded_events():
+    recorder = RecorderBackend()
+    metrics.configure([recorder])
+    yield recorder.events
+    metrics.reset()
 
 
-def test_handle_coinbase_event_new_subscription(flask_client):
-    user = create_new_user()
-    handle_coinbase_event(
-        {"data": {"code": "AAAAAA", "metadata": {"user_id": str(user.id)}}}
-    )
-
-    assert user.is_paid()
-    assert user.is_premium()
-
-    assert CoinbaseSubscription.get_by(user_id=user.id) is not None
+def http_statuses(events) -> list:
+    return [attrs["code"] for name, attrs in events if name == "HttpResponseStatus"]
 
 
-def test_handle_coinbase_event_extend_subscription(flask_client):
-    user = create_new_user()
-    user.trial_end = None
-    Session.commit()
+@pytest.mark.parametrize(
+    "path", ["/health", "/static/favicon.ico", "/admin/static/x.css", "/metrics"]
+)
+def test_infrastructure_requests_are_not_counted(flask_client, recorded_events, path):
+    flask_client.get(path)
 
-    cb = CoinbaseSubscription.create(
-        user_id=user.id, end_at=arrow.now().shift(days=-400), commit=True
-    )
-    assert not cb.is_active()
+    assert http_statuses(recorded_events) == []
 
-    assert not user.is_paid()
-    assert not user.is_premium()
 
-    handle_coinbase_event(
-        {"data": {"code": "AAAAAA", "metadata": {"user_id": str(user.id)}}}
-    )
+def test_page_requests_are_counted(flask_client, recorded_events):
+    flask_client.get("/")
 
-    assert user.is_paid()
-    assert user.is_premium()
-
-    assert CoinbaseSubscription.get_by(user_id=user.id) is not None
+    assert http_statuses(recorded_events) == [302]

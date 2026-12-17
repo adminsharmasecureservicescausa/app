@@ -1,0 +1,116 @@
+import arrow
+import psycopg
+
+from abc import ABC, abstractmethod
+
+from app import metrics
+from app.db import Session
+from app.log import LOG
+from app.models import SyncEvent
+from app.events.event_dispatcher import NOTIFICATION_CHANNEL
+from time import sleep
+from typing import Callable, NoReturn
+
+_DEAD_LETTER_THRESHOLD_MINUTES = 10
+_DEAD_LETTER_INTERVAL_SECONDS = 30
+_DEAD_LETTER_BATCH_SIZE = 10
+
+_POSTGRES_RECONNECT_INTERVAL_SECONDS = 5
+
+
+class EventSource(ABC):
+    @abstractmethod
+    def run(self, on_event: Callable[[SyncEvent], NoReturn]):
+        pass
+
+
+class PostgresEventSource(EventSource):
+    def __init__(self, connection_string: str):
+        self.__connection_string = connection_string
+        self.__connect()
+
+    def run(self, on_event: Callable[[SyncEvent], NoReturn]):
+        while True:
+            try:
+                self.__listen(on_event)
+            except Exception as e:
+                LOG.warning(f"Error listening to events: {e}")
+                sleep(_POSTGRES_RECONNECT_INTERVAL_SECONDS)
+                self.__connect()
+
+    def __listen(self, on_event: Callable[[SyncEvent], NoReturn]):
+        self.__connection.execute(f"LISTEN {NOTIFICATION_CHANNEL};")
+
+        LOG.info("Starting to listen to events")
+        while True:
+            # Yields notifications as they arrive, and returns after 5 seconds
+            # without any so the loop keeps cycling
+            for notify in self.__connection.notifies(timeout=5):
+                LOG.debug(
+                    f"Got NOTIFY: pid={notify.pid} channel={notify.channel} payload={notify.payload}"
+                )
+                try:
+                    webhook_id = int(notify.payload)
+                    event = SyncEvent.get_by(id=webhook_id)
+                    if event is not None:
+                        if event.mark_as_taken():
+                            on_event(event)
+                        else:
+                            LOG.info(f"Event {event.id} was handled by another runner")
+                    else:
+                        LOG.info(f"Could not find event with id={notify.payload}")
+                except Exception as e:
+                    LOG.warning(f"Error getting event: {e}")
+                Session.close()  # Ensure we get a new connection and we don't leave a dangling tx
+
+    def __connect(self):
+        previous = getattr(self, "_PostgresEventSource__connection", None)
+        if previous is not None:
+            try:
+                previous.close()
+            except Exception:
+                pass
+        # LISTEN only receives notifications outside of a transaction
+        self.__connection = psycopg.connect(
+            self.__connection_string,
+            application_name="sl-event-listen",
+            autocommit=True,
+        )
+
+        from app.db import Session
+
+        Session.close()
+
+
+class DeadLetterEventSource(EventSource):
+    def __init__(self, max_retries: int):
+        self.__max_retries = max_retries
+
+    def execute_loop(
+        self, on_event: Callable[[SyncEvent], NoReturn]
+    ) -> list[SyncEvent]:
+        threshold = arrow.utcnow().shift(minutes=-_DEAD_LETTER_THRESHOLD_MINUTES)
+        events = SyncEvent.claim_dead_letter(
+            older_than=threshold,
+            max_retries=self.__max_retries,
+            limit=_DEAD_LETTER_BATCH_SIZE,
+        )
+        if events:
+            LOG.info(f"Got {len(events)} dead letter events")
+            metrics.record_metric("Custom/dead_letter_events_to_process", len(events))
+            for event in events:
+                on_event(event)
+        return events
+
+    @metrics.background_task
+    def run(self, on_event: Callable[[SyncEvent], NoReturn]):
+        while True:
+            try:
+                events = self.execute_loop(on_event)
+                Session.close()  # Ensure that we have a new connection and we don't have a dangling tx with a lock
+                if not events:
+                    LOG.debug("No dead letter events")
+                    sleep(_DEAD_LETTER_INTERVAL_SECONDS)
+            except Exception as e:
+                LOG.warning(f"Error getting dead letter event: {e}")
+                sleep(_DEAD_LETTER_INTERVAL_SECONDS)

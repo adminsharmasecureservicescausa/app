@@ -14,13 +14,14 @@ from email.header import decode_header, Header
 from email.message import Message, EmailMessage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.utils import make_msgid, formatdate
+from email.utils import make_msgid, formatdate, formataddr, parseaddr
 from smtplib import SMTP, SMTPException
 from typing import Tuple, List, Optional, Union
 
 import arrow
 import dkim
 import re2 as re
+import sentry_sdk
 import spf
 from aiosmtpd.smtp import Envelope
 from cachetools import cached, TTLCache
@@ -31,37 +32,21 @@ from email_validator import (
 )
 from flanker.addresslib import address
 from flanker.addresslib.address import EmailAddress
+from flask_login import current_user
 from jinja2 import Environment, FileSystemLoader
 from sqlalchemy import func
 
-from app.config import (
-    ROOT_DIR,
-    POSTFIX_SERVER,
-    DKIM_SELECTOR,
-    DKIM_PRIVATE_KEY,
-    ALIAS_DOMAINS,
-    POSTFIX_SUBMISSION_TLS,
-    MAX_NB_EMAIL_FREE_PLAN,
-    MAX_ALERT_24H,
-    POSTFIX_PORT,
-    URL,
-    LANDING_PAGE_URL,
-    EMAIL_DOMAIN,
-    ALERT_DIRECTORY_DISABLED_ALIAS_CREATION,
-    ALERT_SPF,
-    ALERT_INVALID_TOTP_LOGIN,
-    TEMP_DIR,
-    ALIAS_AUTOMATIC_DISABLE,
-    RSPAMD_SIGN_DKIM,
-    NOREPLY,
-    VERP_PREFIX,
-    VERP_MESSAGE_LIFETIME,
-    VERP_EMAIL_SECRET,
-)
+from app import config
 from app.db import Session
-from app.dns_utils import get_mx_domains
+from app.dns_utils import get_mx_domains, get_a_record
 from app.email import headers
 from app.log import LOG
+from app.mailbox_email_match import (
+    equivalence_reasons,
+    is_email_admin_disabled,
+    mailboxes_matching_email,
+    users_matching_email,
+)
 from app.mail_sender import sl_sendmail
 from app.message_utils import message_to_bytes
 from app.models import (
@@ -77,6 +62,9 @@ from app.models import (
     IgnoreBounceSender,
     InvalidMailboxDomain,
     VerpType,
+    available_sl_email,
+    ForbiddenMxIp,
+    PartnerUser,
 )
 from app.utils import (
     random_string,
@@ -90,197 +78,269 @@ VERP_TIME_START = 1640995200
 VERP_HMAC_ALGO = "sha3-224"
 
 
-def render(template_name, **kwargs) -> str:
-    templates_dir = os.path.join(ROOT_DIR, "templates", "emails")
+def get_noreply_address(user=None) -> str:
+    """Full RFC 5322 formatted noreply address, e.g. '"SimpleLogin (noreply)" <noreply@sl.io>'"""
+    if user and user.created_by_partner:
+        return config.PARTNER_NOREPLY
+    return config.NOREPLY
+
+
+def get_noreply_email(user=None) -> str:
+    """Bare noreply email address, e.g. 'noreply@sl.io'"""
+    if user and PartnerUser.get_by(user_id=user.id):
+        return config.PARTNER_NOREPLY_EMAIL
+    return config.NOREPLY_EMAIL
+
+
+def get_noreply_domain(user=None) -> str:
+    """Domain part of the noreply email, e.g. 'sl.io'"""
+    return get_email_domain_part(get_noreply_email(user))
+
+
+def render(template_name: str, user: Optional[User], **kwargs) -> str:
+    templates_dir = os.path.join(config.ROOT_DIR, "templates", "emails")
     env = Environment(loader=FileSystemLoader(templates_dir))
 
     template = env.get_template(template_name)
 
+    if user is None:
+        if current_user and current_user.is_authenticated:
+            user = current_user
+
+    use_partner_template = False
+    if user:
+        use_partner_template = user.has_used_alias_from_partner()
+        kwargs["user"] = user
+
     return template.render(
-        MAX_NB_EMAIL_FREE_PLAN=MAX_NB_EMAIL_FREE_PLAN,
-        URL=URL,
-        LANDING_PAGE_URL=LANDING_PAGE_URL,
+        MAX_NB_EMAIL_FREE_PLAN=config.MAX_NB_EMAIL_FREE_PLAN,
+        URL=config.URL,
+        LANDING_PAGE_URL=config.LANDING_PAGE_URL,
         YEAR=arrow.now().year,
+        SERVICE_PROVIDER="Proton" if use_partner_template else "SimpleLogin",
         **kwargs,
     )
 
 
 def send_welcome_email(user):
-    to_email, unsubscribe_link, via_email = user.get_communication_email()
-    if not to_email:
+    comm_email, unsubscribe_link, via_email = user.get_communication_email()
+    if not comm_email:
         return
 
     # whether this email is sent to an alias
-    alias = to_email if to_email != user.email else None
+    alias = comm_email if comm_email != user.email else None
 
     send_email(
-        to_email,
-        f"Welcome to SimpleLogin",
+        comm_email,
+        "Welcome to SimpleLogin",
         render("com/welcome.txt", user=user, alias=alias),
         render("com/welcome.html", user=user, alias=alias),
         unsubscribe_link,
         via_email,
+        user=user,
     )
 
 
 def send_trial_end_soon_email(user):
     send_email(
         user.email,
-        f"Your trial will end soon",
+        "Your trial will end soon",
         render("transactional/trial-end.txt.jinja2", user=user),
         render("transactional/trial-end.html", user=user),
         ignore_smtp_error=True,
+        user=user,
     )
 
 
-def send_activation_email(email, activation_link):
+def send_activation_email(user: User, activation_link):
+    if not user.can_send_or_receive():
+        return
     send_email(
-        email,
-        f"Just one more step to join SimpleLogin",
+        user.email,
+        "Just one more step to join SimpleLogin",
         render(
             "transactional/activation.txt",
+            user=user,
             activation_link=activation_link,
-            email=email,
+            email=user.email,
         ),
         render(
             "transactional/activation.html",
+            user=user,
             activation_link=activation_link,
-            email=email,
+            email=user.email,
         ),
+        user=user,
     )
 
 
-def send_reset_password_email(email, reset_password_link):
+def send_reset_password_email(user: User, reset_password_link):
+    if not user.can_send_or_receive():
+        return
     send_email(
-        email,
+        user.email,
         "Reset your password on SimpleLogin",
         render(
             "transactional/reset-password.txt",
+            user=user,
             reset_password_link=reset_password_link,
         ),
         render(
             "transactional/reset-password.html",
+            user=user,
             reset_password_link=reset_password_link,
         ),
+        user=user,
     )
 
 
-def send_change_email(new_email, current_email, link):
+def send_change_email(user: User, new_email, link):
+    if not user.can_send_or_receive():
+        return
     send_email(
         new_email,
         "Confirm email update on SimpleLogin",
         render(
             "transactional/change-email.txt",
+            user=user,
             link=link,
             new_email=new_email,
-            current_email=current_email,
+            current_email=user.email,
         ),
         render(
             "transactional/change-email.html",
+            user=user,
             link=link,
             new_email=new_email,
-            current_email=current_email,
+            current_email=user.email,
         ),
+        user=user,
     )
 
 
-def send_invalid_totp_login_email(user, totp_type):
+def send_invalid_totp_login_email(user: User, totp_type):
+    if not user.can_send_or_receive():
+        return
     send_email_with_rate_control(
         user,
-        ALERT_INVALID_TOTP_LOGIN,
+        config.ALERT_INVALID_TOTP_LOGIN,
         user.email,
         "Unsuccessful attempt to login to your SimpleLogin account",
         render(
             "transactional/invalid-totp-login.txt",
+            user=user,
             type=totp_type,
         ),
         render(
             "transactional/invalid-totp-login.html",
+            user=user,
             type=totp_type,
         ),
         1,
     )
 
 
-def send_test_email_alias(email, name):
+def send_test_email_alias(user: User, email: str):
+    if not user.can_send_or_receive():
+        return
     send_email(
         email,
         f"This email is sent to {email}",
         render(
             "transactional/test-email.txt",
-            name=name,
+            user=user,
+            name=user.name,
             alias=email,
         ),
         render(
             "transactional/test-email.html",
-            name=name,
+            user=user,
+            name=user.name,
             alias=email,
         ),
+        user=user,
     )
 
 
-def send_cannot_create_directory_alias(user, alias_address, directory_name):
+def send_cannot_create_directory_alias(user: User, alias_address, directory_name):
     """when user cancels their subscription, they cannot create alias on the fly.
     If this happens, send them an email to notify
     """
+    if not user.can_send_or_receive():
+        return
     send_email(
         user.email,
         f"Alias {alias_address} cannot be created",
         render(
             "transactional/cannot-create-alias-directory.txt",
+            user=user,
             alias=alias_address,
             directory=directory_name,
         ),
         render(
             "transactional/cannot-create-alias-directory.html",
+            user=user,
             alias=alias_address,
             directory=directory_name,
         ),
+        user=user,
     )
 
 
-def send_cannot_create_directory_alias_disabled(user, alias_address, directory_name):
+def send_cannot_create_directory_alias_disabled(
+    user: User, alias_address, directory_name
+):
     """when the directory is disabled, new alias can't be created on-the-fly.
     Send user an email to notify of an attempt
     """
+    if not user.can_send_or_receive():
+        return
     send_email_with_rate_control(
         user,
-        ALERT_DIRECTORY_DISABLED_ALIAS_CREATION,
+        config.ALERT_DIRECTORY_DISABLED_ALIAS_CREATION,
         user.email,
         f"Alias {alias_address} cannot be created",
         render(
             "transactional/cannot-create-alias-directory-disabled.txt",
+            user=user,
             alias=alias_address,
             directory=directory_name,
         ),
         render(
             "transactional/cannot-create-alias-directory-disabled.html",
+            user=user,
             alias=alias_address,
             directory=directory_name,
         ),
     )
 
 
-def send_cannot_create_domain_alias(user, alias, domain):
+def send_cannot_create_domain_alias(user: User, alias, domain):
     """when user cancels their subscription, they cannot create alias on the fly with custom domain.
     If this happens, send them an email to notify
     """
+    if not user.can_send_or_receive():
+        return
     send_email(
         user.email,
         f"Alias {alias} cannot be created",
         render(
             "transactional/cannot-create-alias-domain.txt",
+            user=user,
             alias=alias,
             domain=domain,
         ),
         render(
             "transactional/cannot-create-alias-domain.html",
+            user=user,
             alias=alias,
             domain=domain,
         ),
+        user=user,
     )
 
 
+@sentry_sdk.trace
 def send_email(
     to_email,
     subject,
@@ -292,13 +352,26 @@ def send_email(
     ignore_smtp_error=False,
     from_name=None,
     from_addr=None,
+    user=None,
 ):
     to_email = sanitize_email(to_email)
 
     LOG.d("send email to %s, subject '%s'", to_email, subject)
 
-    from_name = from_name or NOREPLY
-    from_addr = from_addr or NOREPLY
+    parsed_addr = parseaddr(get_noreply_address(user))
+    if (
+        not parsed_addr
+        or len(parsed_addr) < 2
+        or not parsed_addr[0]
+        or not parsed_addr[1]
+    ):
+        default_email = get_noreply_email(user)
+        default_name = default_email
+    else:
+        (default_name, default_email) = parsed_addr
+    from_name = from_name or default_name
+    from_addr = from_addr or default_email
+    from_domain = get_email_domain_part(from_addr)
 
     if html:
         msg = MIMEMultipart("alternative")
@@ -313,13 +386,14 @@ def send_email(
     msg[headers.FROM] = f'"{from_name}" <{from_addr}>'
     msg[headers.TO] = to_email
 
-    msg_id_header = make_msgid(domain=EMAIL_DOMAIN)
+    msg_id_header = make_msgid(domain=config.EMAIL_DOMAIN)
     msg[headers.MESSAGE_ID] = msg_id_header
 
     date_header = formatdate()
     msg[headers.DATE] = date_header
 
-    msg[headers.MIME_VERSION] = "1.0"
+    if headers.MIME_VERSION not in msg:
+        msg[headers.MIME_VERSION] = "1.0"
 
     if unsubscribe_link:
         add_or_replace_header(msg, headers.LIST_UNSUBSCRIBE, f"<{unsubscribe_link}>")
@@ -332,11 +406,9 @@ def send_email(
     email_domain = from_addr[from_addr.find("@") + 1 :]
     add_dkim_signature(msg, email_domain)
 
-    transaction = TransactionalEmail.create(email=to_email, commit=True)
-
     # use a different envelope sender for each transactional email (aka VERP)
     sl_sendmail(
-        generate_verp_email(VerpType.transactional, transaction.id),
+        commit_transactional_verp_email(to_email, from_domain),
         to_email,
         msg,
         retries=retries,
@@ -351,7 +423,7 @@ def send_email_with_rate_control(
     subject,
     plaintext,
     html=None,
-    max_nb_alert=MAX_ALERT_24H,
+    max_nb_alert=config.MAX_ALERT_24H,
     nb_day=1,
     ignore_smtp_error=False,
     retries=0,
@@ -384,11 +456,11 @@ def send_email_with_rate_control(
 
     if ignore_smtp_error:
         try:
-            send_email(to_email, subject, plaintext, html, retries=retries)
+            send_email(to_email, subject, plaintext, html, retries=retries, user=user)
         except SMTPException:
             LOG.w("Cannot send email to %s, subject %s", to_email, subject)
     else:
-        send_email(to_email, subject, plaintext, html, retries=retries)
+        send_email(to_email, subject, plaintext, html, retries=retries, user=user)
 
     return True
 
@@ -422,7 +494,7 @@ def send_email_at_most_times(
 
     SentAlert.create(user_id=user.id, alert_type=alert_type, to_email=to_email)
     Session.commit()
-    send_email(to_email, subject, plaintext, html)
+    send_email(to_email, subject, plaintext, html, user=user)
     return True
 
 
@@ -448,7 +520,7 @@ def get_email_domain_part(address):
 
 
 def add_dkim_signature(msg: Message, email_domain: str):
-    if RSPAMD_SIGN_DKIM:
+    if config.RSPAMD_SIGN_DKIM:
         LOG.d("DKIM signature will be added by rspamd")
         msg[headers.SL_WANT_SIGNING] = "yes"
         return
@@ -463,9 +535,9 @@ def add_dkim_signature(msg: Message, email_domain: str):
             continue
 
     # To investigate why some emails can't be DKIM signed. todo: remove
-    if TEMP_DIR:
+    if config.TEMP_DIR:
         file_name = str(uuid.uuid4()) + ".eml"
-        with open(os.path.join(TEMP_DIR, file_name), "wb") as f:
+        with open(os.path.join(config.TEMP_DIR, file_name), "wb") as f:
             f.write(msg.as_bytes())
 
         LOG.w("email saved to %s", file_name)
@@ -480,12 +552,12 @@ def add_dkim_signature_with_header(
 
     # Specify headers in "byte" form
     # Generate message signature
-    if DKIM_PRIVATE_KEY:
+    if config.DKIM_PRIVATE_KEY:
         sig = dkim.sign(
             message_to_bytes(msg),
-            DKIM_SELECTOR,
+            config.DKIM_SELECTOR,
             email_domain.encode(),
-            DKIM_PRIVATE_KEY.encode(),
+            config.DKIM_PRIVATE_KEY.encode(),
             include_headers=dkim_headers,
         )
         sig = sig.decode()
@@ -512,16 +584,21 @@ def delete_header(msg: Message, header: str):
             del msg._headers[i]
 
 
+def sanitize_header_value(value: str) -> str:
+    return value.strip().replace("\n", " ").replace("\r", "")
+
+
 def sanitize_header(msg: Message, header: str):
     """remove trailing space and remove linebreak from a header"""
+    header_lowercase = header.lower()
     for i in reversed(range(len(msg._headers))):
         header_name = msg._headers[i][0].lower()
-        if header_name == header.lower():
+        if header_name == header_lowercase:
             # msg._headers[i] is a tuple like ('From', 'hey@google.com')
             if msg._headers[i][1]:
                 msg._headers[i] = (
                     msg._headers[i][0],
-                    msg._headers[i][1].strip().replace("\n", " "),
+                    sanitize_header_value(msg._headers[i][1]),
                 )
 
 
@@ -537,10 +614,12 @@ def delete_all_headers_except(msg: Message, headers: [str]):
 def can_create_directory_for_address(email_address: str) -> bool:
     """return True if an email ends with one of the alias domains provided by SimpleLogin"""
     # not allow creating directory with premium domain
-    for domain in ALIAS_DOMAINS:
+    for domain in config.ALIAS_DOMAINS:
         if email_address.endswith("@" + domain):
             return True
-
+    LOG.i(
+        f"Cannot create address in directory for {email_address} since it does not belong to a valid directory domain"
+    )
     return False
 
 
@@ -556,6 +635,165 @@ def is_valid_alias_address_domain(email_address) -> bool:
     return False
 
 
+class EmailCannotBeUsedReason(enum.Enum):
+    InvalidEmailAddress = "This email address is not valid"
+    InvalidEmailDomain = "This email domain is not valid"
+    IsSimpleLoginDomain = "This email is a SimpleLogin domain"
+    IsCustomDomain = (
+        "This email address belongs to a custom domain that has already been registered"
+    )
+    InvalidMailboxDomain = "We don't allow mailboxes using this domain"
+    NoMxRecordFound = "We couldn't get any MX records configured for this domain"
+    ForbiddenMxRecordFound = (
+        "We don't allow mailbox domains that point to these MX records"
+    )
+    EmailOfDisabledUser = "This email address is not allowed"
+    MailboxOfDisabledUser = "This email address is not allowed"
+    MailboxAdminDisabled = "This email address is not allowed"
+
+
+class MailboxDomainCheckResult:
+    """Detailed result of a domain-level mailbox check, for admin use."""
+
+    def __init__(
+        self,
+        can_be_used: bool,
+        reason: Optional[EmailCannotBeUsedReason] = None,
+        detail: Optional[str] = None,
+    ):
+        self.can_be_used = can_be_used
+        self.reason = reason
+        self.detail = detail
+
+
+def check_domain_for_mailbox(domain: str) -> MailboxDomainCheckResult:
+    """Check whether a domain can be used for mailboxes.
+
+    This is the single source of truth for domain-level mailbox checks.
+    Returns a MailboxDomainCheckResult with a human-readable detail string.
+    """
+    if not domain or "." not in domain:
+        return MailboxDomainCheckResult(
+            can_be_used=False,
+            reason=EmailCannotBeUsedReason.InvalidEmailDomain,
+            detail=f"'{domain}' is not a valid domain name.",
+        )
+
+    if SLDomain.get_by(domain=domain):
+        LOG.d("domain %s is a SL domain", domain)
+        return MailboxDomainCheckResult(
+            can_be_used=False,
+            reason=EmailCannotBeUsedReason.IsSimpleLoginDomain,
+            detail=f"'{domain}' is a SimpleLogin alias domain and cannot be used for mailboxes.",
+        )
+
+    custom_domain = CustomDomain.get_by(domain=domain, verified=True)
+    if custom_domain is not None:
+        LOG.d("domain %s is custom domain %s", domain, custom_domain)
+        return MailboxDomainCheckResult(
+            can_be_used=False,
+            reason=EmailCannotBeUsedReason.IsCustomDomain,
+            detail=f"'{domain}' is a verified custom domain (ID: {custom_domain.id}, owned by user ID: {custom_domain.user_id}).",
+        )
+
+    if is_invalid_mailbox_domain(domain):
+        LOG.d("domain %s is an invalid mailbox domain", domain)
+        return MailboxDomainCheckResult(
+            can_be_used=False,
+            reason=EmailCannotBeUsedReason.InvalidMailboxDomain,
+            detail=f"'{domain}' is listed as an invalid mailbox domain.",
+        )
+
+    mx_domains = get_mx_domain_list(domain)
+
+    if not config.SKIP_MX_LOOKUP_ON_CHECK and not mx_domains:
+        LOG.d("no MX record for domain %s", domain)
+        return MailboxDomainCheckResult(
+            can_be_used=False,
+            reason=EmailCannotBeUsedReason.NoMxRecordFound,
+            detail=f"No MX records found for '{domain}'.",
+        )
+
+    mx_ips = set()
+    for mx_domain in mx_domains:
+        if is_invalid_mailbox_domain(mx_domain):
+            LOG.d("MX domain %s for %s is an invalid mailbox domain", mx_domain, domain)
+            return MailboxDomainCheckResult(
+                can_be_used=False,
+                reason=EmailCannotBeUsedReason.InvalidMailboxDomain,
+                detail=f"MX domain '{mx_domain}' (used by '{domain}') is listed as an invalid mailbox domain.",
+            )
+        a_record = get_a_record(mx_domain)
+        LOG.i("Found MX domain %s for %s with A record %s", mx_domain, domain, a_record)
+        if a_record is not None:
+            mx_ips.add(a_record)
+
+    if mx_ips:
+        forbidden = ForbiddenMxIp.filter(ForbiddenMxIp.ip.in_(list(mx_ips))).all()
+        if forbidden:
+            forbidden_str = ", ".join(fi.ip for fi in forbidden)
+            LOG.i("Found forbidden MX IPs for domain %s: %s", domain, forbidden_str)
+            return MailboxDomainCheckResult(
+                can_be_used=False,
+                reason=EmailCannotBeUsedReason.ForbiddenMxRecordFound,
+                detail=f"Forbidden MX IP(s) detected for '{domain}': {forbidden_str}.",
+            )
+
+    mx_list = ", ".join(mx_domains) if mx_domains else "none found (MX check skipped)"
+    return MailboxDomainCheckResult(
+        can_be_used=True,
+        detail=f"'{domain}' can be used as a mailbox domain. MX record(s): {mx_list}.",
+    )
+
+
+def email_can_be_used_as_mailbox_with_reason(
+    email_address: str,
+) -> Optional[EmailCannotBeUsedReason]:
+    try:
+        domain = validate_email(
+            email_address, check_deliverability=False, allow_smtputf8=False
+        ).domain
+    except EmailNotValidError:
+        LOG.d("%s is invalid email address", email_address)
+        return EmailCannotBeUsedReason.InvalidEmailAddress
+
+    if not domain:
+        LOG.d("no valid domain associated to %s", email_address)
+        return EmailCannotBeUsedReason.InvalidEmailDomain
+
+    domain_result = check_domain_for_mailbox(domain)
+    if not domain_result.can_be_used:
+        return domain_result.reason
+
+    for existing_user in users_matching_email(email_address).all():
+        if existing_user.disabled:
+            LOG.d(
+                f"User {existing_user} is disabled. {email_address} cannot be used for other mailbox"
+            )
+            return EmailCannotBeUsedReason.EmailOfDisabledUser
+
+    for existing_user in (
+        User.query()
+        .filter(
+            User.id.in_(
+                mailboxes_matching_email(email_address).with_entities(Mailbox.user_id)
+            )
+        )
+        .all()
+    ):
+        if existing_user.disabled:
+            LOG.d(
+                f"User {existing_user} is disabled and has a mailbox with {email_address}. It cannot be used for other mailbox"
+            )
+            return EmailCannotBeUsedReason.MailboxOfDisabledUser
+
+    if is_email_admin_disabled(email_address):
+        LOG.d(f"{email_address} matches an admin-disabled mailbox")
+        return EmailCannotBeUsedReason.MailboxAdminDisabled
+
+    return None
+
+
 def email_can_be_used_as_mailbox(email_address: str) -> bool:
     """Return True if an email can be used as a personal email.
     Use the email domain as criteria. A domain can be used if it is not:
@@ -564,46 +802,7 @@ def email_can_be_used_as_mailbox(email_address: str) -> bool:
     - one of custom domains
     - a disposable domain
     """
-    try:
-        domain = validate_email(
-            email_address, check_deliverability=False, allow_smtputf8=False
-        ).domain
-    except EmailNotValidError:
-        LOG.d("%s is invalid email address", email_address)
-        return False
-
-    if not domain:
-        LOG.d("no valid domain associated to %s", email_address)
-        return False
-
-    if SLDomain.get_by(domain=domain):
-        LOG.d("%s is a SL domain", email_address)
-        return False
-
-    from app.models import CustomDomain
-
-    if CustomDomain.get_by(domain=domain, verified=True):
-        LOG.d("domain %s is a SimpleLogin custom domain", domain)
-        return False
-
-    if is_invalid_mailbox_domain(domain):
-        LOG.d("Domain %s is invalid mailbox domain", domain)
-        return False
-
-    # check if email MX domain is disposable
-    mx_domains = get_mx_domain_list(domain)
-
-    # if no MX record, email is not valid
-    if not mx_domains:
-        LOG.d("No MX record for domain %s", domain)
-        return False
-
-    for mx_domain in mx_domains:
-        if is_invalid_mailbox_domain(mx_domain):
-            LOG.d("MX Domain %s %s is invalid mailbox domain", mx_domain, domain)
-            return False
-
-    return True
+    return email_can_be_used_as_mailbox_with_reason(email_address) is None
 
 
 def is_invalid_mailbox_domain(domain):
@@ -621,21 +820,33 @@ def is_invalid_mailbox_domain(domain):
     return False
 
 
-def get_mx_domain_list(domain) -> [str]:
+def get_mx_domain_list(domain) -> List[str]:
     """return list of MX domains for a given email.
     domain name ends *without* a dot (".") at the end.
     """
     priority_domains = get_mx_domains(domain)
 
-    return [d[:-1] for _, d in priority_domains]
+    mx_domains = []
+    for prio in priority_domains:
+        for domain in priority_domains[prio]:
+            mx_domains.append(domain[:-1])
+    return mx_domains
 
 
 def personal_email_already_used(email_address: str) -> bool:
-    """test if an email can be used as user email"""
-    if User.get_by(email=email_address):
-        return True
-
-    return False
+    """test if an email, or an equivalent of it, is already a user email"""
+    existing_user = users_matching_email(email_address).first()
+    if existing_user is None:
+        return False
+    reasons = equivalence_reasons(email_address, existing_user.email)
+    LOG.i(
+        "Email %s is already used by user %s: it is equivalent to %s (%s)",
+        email_address,
+        existing_user.id,
+        existing_user.email,
+        ", ".join(reasons) or "same address",
+    )
+    return True
 
 
 def mailbox_already_used(email: str, user) -> bool:
@@ -788,7 +999,7 @@ def get_header_unicode(header: Union[str, Header]) -> str:
     ret = ""
     for to_decoded_str, charset in decode_header(header):
         if charset is None:
-            if type(to_decoded_str) is bytes:
+            if isinstance(to_decoded_str, bytes):
                 decoded_str = to_decoded_str.decode()
             else:
                 decoded_str = to_decoded_str
@@ -825,13 +1036,13 @@ def to_bytes(msg: Message):
     for generator_policy in [None, policy.SMTP, policy.SMTPUTF8]:
         try:
             return msg.as_bytes(policy=generator_policy)
-        except:
+        except Exception:
             LOG.w("as_bytes() fails with %s policy", policy, exc_info=True)
 
     msg_string = msg.as_string()
     try:
         return msg_string.encode()
-    except:
+    except Exception:
         LOG.w("as_string().encode() fails", exc_info=True)
 
     return msg_string.encode(errors="replace")
@@ -842,23 +1053,10 @@ def should_add_dkim_signature(domain: str) -> bool:
         return True
 
     custom_domain: CustomDomain = CustomDomain.get_by(domain=domain)
-    if custom_domain.dkim_verified:
+    if custom_domain and custom_domain.dkim_verified:
         return True
 
     return False
-
-
-def is_valid_email(email_address: str) -> bool:
-    """
-    Used to check whether an email address is valid
-    NOT run MX check.
-    NOT allow unicode.
-    """
-    try:
-        validate_email(email_address, check_deliverability=False, allow_smtputf8=False)
-        return True
-    except EmailNotValidError:
-        return False
 
 
 class EmailEncoding(enum.Enum):
@@ -931,22 +1129,35 @@ def decode_text(text: str, encoding: EmailEncoding = EmailEncoding.NO) -> str:
         return text
 
 
-def add_header(msg: Message, text_header, html_header) -> Message:
+def add_header(
+    msg: Message, text_header, html_header=None, subject_prefix=None
+) -> Message:
+    if not html_header:
+        html_header = text_header.replace("\n", "<br>")
+
+    if subject_prefix is not None:
+        subject = msg[headers.SUBJECT]
+        if not subject:
+            msg.add_header(headers.SUBJECT, subject_prefix)
+        else:
+            subject = f"{subject_prefix} {subject}"
+            msg.replace_header(headers.SUBJECT, subject)
+
     content_type = msg.get_content_type().lower()
     if content_type == "text/plain":
         encoding = get_encoding(msg)
         payload = msg.get_payload()
-        if type(payload) is str:
+        if isinstance(payload, str):
             clone_msg = copy(msg)
             new_payload = f"""{text_header}
----
+------------------------------
 {decode_text(payload, encoding)}"""
             clone_msg.set_payload(encode_text(new_payload, encoding))
             return clone_msg
     elif content_type == "text/html":
         encoding = get_encoding(msg)
         payload = msg.get_payload()
-        if type(payload) is str:
+        if isinstance(payload, str):
             new_payload = f"""<table width="100%" style="width: 100%; -premailer-width: 100%; -premailer-cellpadding: 0;
   -premailer-cellspacing: 0; margin: 0; padding: 0;">
     <tr>
@@ -968,6 +1179,8 @@ def add_header(msg: Message, text_header, html_header) -> Message:
         for part in msg.get_payload():
             if isinstance(part, Message):
                 new_parts.append(add_header(part, text_header, html_header))
+            elif isinstance(part, str):
+                new_parts.append(MIMEText(part))
             else:
                 new_parts.append(part)
         clone_msg = copy(msg)
@@ -976,7 +1189,14 @@ def add_header(msg: Message, text_header, html_header) -> Message:
 
     elif content_type in ("multipart/mixed", "multipart/signed"):
         new_parts = []
-        parts = list(msg.get_payload())
+        payload = msg.get_payload()
+        if isinstance(payload, str):
+            # The message is badly formatted inject as new
+            new_parts = [MIMEText(text_header, "plain"), MIMEText(payload, "plain")]
+            clone_msg = copy(msg)
+            clone_msg.set_payload(new_parts)
+            return clone_msg
+        parts = list(payload)
         LOG.d("only add header for the first part for %s", content_type)
         for ix, part in enumerate(parts):
             if ix == 0:
@@ -992,7 +1212,72 @@ def add_header(msg: Message, text_header, html_header) -> Message:
     return msg
 
 
-def replace(msg: Message, old, new) -> Message:
+def remove_sender_pgp_key_attachment(msg: Message) -> Message:
+    """Remove PGP public key attachments from the message.
+
+    When a user replies to an email and their client is configured to sign emails and attach the public key,
+    this attachment leaks the user's real email address, so we strip it before forwarding the reply to the
+    external contact.
+
+    IT also removes PGP signature attachments (application/pgp-signature) for the same privacy reason.
+    """
+    content_type = msg.get_content_type()
+
+    if not content_type.startswith("multipart/"):
+        return msg
+
+    payload = msg.get_payload()
+    if not isinstance(payload, list):
+        return msg
+
+    new_parts = []
+    changed = False
+    for part in payload:
+        if _is_pgp_key_or_signature_attachment(part):
+            LOG.i(
+                "Removing PGP key/signature attachment: %s (%s)",
+                part.get_filename(),
+                part.get_content_type(),
+            )
+            changed = True
+            continue
+        # Recurse into nested multipart parts
+        new_part = remove_sender_pgp_key_attachment(part)
+        if new_part is not part:
+            changed = True
+        new_parts.append(new_part)
+
+    if not changed:
+        return msg
+
+    # Clone the message to avoid modifying the original one, so we don't lose metadata
+    # in case we need to store it
+    clone_msg = copy(msg)
+    clone_msg.set_payload(new_parts)
+    return clone_msg
+
+
+def _is_pgp_key_or_signature_attachment(part: Message) -> bool:
+    content_type = part.get_content_type()
+
+    if content_type in ["application/pgp-signature", "application/pgp-keys"]:
+        return True
+
+    # Check for attachments that don't have the right content-type set
+    filename = part.get_filename()
+    if not filename:
+        return False
+
+    filename = filename.lower()
+
+    return filename.startswith("publickey") and filename.endswith(".asc")
+
+
+def replace(msg: Union[Message, str], old, new) -> Union[Message, str]:
+    if isinstance(msg, str):
+        msg = msg.replace(old, new)
+        return msg
+
     content_type = msg.get_content_type()
 
     if (
@@ -1012,14 +1297,14 @@ def replace(msg: Message, old, new) -> Message:
     if content_type in ("text/plain", "text/html"):
         encoding = get_encoding(msg)
         payload = msg.get_payload()
-        if type(payload) is str:
+        if isinstance(payload, str):
             if encoding == EmailEncoding.QUOTED:
                 LOG.d("handle quoted-printable replace %s -> %s", old, new)
                 # first decode the payload
                 try:
                     new_payload = quopri.decodestring(payload).decode("utf-8")
                 except UnicodeDecodeError:
-                    LOG.w("cannot decode payload:%s", payload)
+                    LOG.w("cannot decode payload: %s", payload[:200])
                     return msg
                 # then replace the old text
                 new_payload = new_payload.replace(old, new)
@@ -1057,7 +1342,7 @@ def replace(msg: Message, old, new) -> Message:
     return msg
 
 
-def generate_reply_email(contact_email: str, user: User) -> str:
+def generate_reply_email(contact_email: str, alias: Alias) -> str:
     """
     generate a reply_email (aka reverse-alias), make sure it isn't used by any contact
     """
@@ -1068,19 +1353,26 @@ def generate_reply_email(contact_email: str, user: User) -> str:
 
     include_sender_in_reverse_alias = False
 
+    user = alias.user
     # user has set this option explicitly
     if user.include_sender_in_reverse_alias is not None:
         include_sender_in_reverse_alias = user.include_sender_in_reverse_alias
 
     if include_sender_in_reverse_alias and contact_email:
+        # use _ instead of . to avoid AC_FROM_MANY_DOTS SpamAssassin rule
+        contact_email = contact_email.replace("@", "_at_")
+        contact_email = contact_email.replace(".", "_")
         # make sure contact_email can be ascii-encoded
         contact_email = convert_to_id(contact_email)
         contact_email = sanitize_email(contact_email)
         contact_email = contact_email[:45]
-        # use _ instead of . to avoid AC_FROM_MANY_DOTS SpamAssassin rule
-        contact_email = contact_email.replace("@", "_at_")
-        contact_email = contact_email.replace(".", "_")
         contact_email = convert_to_alphanumeric(contact_email)
+
+    reply_domain = config.EMAIL_DOMAIN
+    alias_domain = get_email_domain_part(alias.email)
+    sl_domain = SLDomain.get_by(domain=alias_domain)
+    if sl_domain and sl_domain.use_as_reverse_alias:
+        reply_domain = alias_domain
 
     # not use while to avoid infinite loop
     for _ in range(1000):
@@ -1088,16 +1380,16 @@ def generate_reply_email(contact_email: str, user: User) -> str:
             random_length = random.randint(5, 10)
             reply_email = (
                 # do not use the ra+ anymore
-                # f"ra+{contact_email}+{random_string(random_length)}@{EMAIL_DOMAIN}"
-                f"{contact_email}_{random_string(random_length)}@{EMAIL_DOMAIN}"
+                # f"ra+{contact_email}+{random_string(random_length)}@{config.EMAIL_DOMAIN}"
+                f"{contact_email}_{random_string(random_length)}@{reply_domain}"
             )
         else:
             random_length = random.randint(20, 50)
             # do not use the ra+ anymore
-            # reply_email = f"ra+{random_string(random_length)}@{EMAIL_DOMAIN}"
-            reply_email = f"{random_string(random_length)}@{EMAIL_DOMAIN}"
+            # reply_email = f"ra+{random_string(random_length)}@{config.EMAIL_DOMAIN}"
+            reply_email = f"{random_string(random_length)}@{reply_domain}"
 
-        if not Contact.get_by(reply_email=reply_email):
+        if available_sl_email(reply_email):
             return reply_email
 
     raise Exception("Cannot generate reply email")
@@ -1108,29 +1400,9 @@ def is_reverse_alias(address: str) -> bool:
     if Contact.get_by(reply_email=address):
         return True
 
-    return address.endswith(f"@{EMAIL_DOMAIN}") and (
+    return address.endswith(f"@{config.EMAIL_DOMAIN}") and (
         address.startswith("reply+") or address.startswith("ra+")
     )
-
-
-# allow also + and @ that are present in a reply address
-_ALLOWED_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.+@"
-
-
-def normalize_reply_email(reply_email: str) -> str:
-    """Handle the case where reply email contains *strange* char that was wrongly generated in the past"""
-    if not reply_email.isascii():
-        reply_email = convert_to_id(reply_email)
-
-    ret = []
-    # drop all control characters like shift, separator, etc
-    for c in reply_email:
-        if c not in _ALLOWED_CHARS:
-            ret.append("_")
-        else:
-            ret.append(c)
-
-    return "".join(ret)
 
 
 def should_disable(alias: Alias) -> (bool, str):
@@ -1142,7 +1414,7 @@ def should_disable(alias: Alias) -> (bool, str):
         LOG.w("%s cannot be disabled", alias)
         return False, ""
 
-    if not ALIAS_AUTOMATIC_DISABLE:
+    if not config.ALIAS_AUTOMATIC_DISABLE:
         return False, ""
 
     yesterday = arrow.now().shift(days=-1)
@@ -1157,11 +1429,11 @@ def should_disable(alias: Alias) -> (bool, str):
         .count()
     )
     # if more than 12 bounces in 24h -> disable alias
-    if nb_bounced_last_24h > 12:
-        return True, "+12 bounces in the last 24h"
+    if nb_bounced_last_24h > config.MAX_BOUNCES_1D:
+        return True, f"More than {config.MAX_BOUNCES_1D} bounces in the last 24h"
 
     # if more than 5 bounces but has +10 bounces last week -> disable alias
-    elif nb_bounced_last_24h > 5:
+    elif nb_bounced_last_24h > 1:
         one_week_ago = arrow.now().shift(days=-7)
         nb_bounced_7d_1d = (
             Session.query(EmailLog)
@@ -1174,10 +1446,10 @@ def should_disable(alias: Alias) -> (bool, str):
             .filter(EmailLog.alias_id == alias.id)
             .count()
         )
-        if nb_bounced_7d_1d > 10:
+        if nb_bounced_7d_1d > config.MAX_BOUNCES_1W:
             return (
                 True,
-                "+5 bounces in the last 24h and +10 bounces in the last 7 days",
+                f"More than {config.MAX_BOUNCES_1W} bounces in the last 7 days",
             )
     else:
         # alias level
@@ -1236,6 +1508,7 @@ def spf_pass(
     alias: Alias,
     contact_email: str,
     msg: Message,
+    strict: bool = False,
 ) -> bool:
     ip = msg[headers.SL_CLIENT_IP]
     if ip:
@@ -1244,10 +1517,13 @@ def spf_pass(
             r = spf.check2(i=ip, s=envelope.mail_from, h=None)
         except Exception:
             LOG.e("SPF error, mailbox %s, ip %s", mailbox.email, ip)
+            if strict:
+                return False
         else:
             # TODO: Handle temperr case (e.g. dns timeout)
-            # only an absolute pass, or no SPF policy at all is 'valid'
-            if r[0] not in ["pass", "none"]:
+            # only an absolute pass, or no SPF policy at all is 'valid' -- unless `strict`
+            valid_results = ["pass"] if strict else ["pass", "none"]
+            if r[0] not in valid_results:
                 LOG.w(
                     "SPF fail for mailbox %s, reason %s, failed IP %s",
                     mailbox.email,
@@ -1257,22 +1533,24 @@ def spf_pass(
                 subject = get_header_unicode(msg[headers.SUBJECT])
                 send_email_with_rate_control(
                     user,
-                    ALERT_SPF,
+                    config.ALERT_SPF,
                     mailbox.email,
                     f"SimpleLogin Alert: attempt to send emails from your alias {alias.email} from unknown IP Address",
                     render(
                         "transactional/spf-fail.txt",
+                        user=user,
                         alias=alias.email,
                         ip=ip,
-                        mailbox_url=URL + f"/dashboard/mailbox/{mailbox.id}#spf",
+                        mailbox_url=config.URL + f"/dashboard/mailbox/{mailbox.id}#spf",
                         to_email=contact_email,
                         subject=subject,
                         time=arrow.now(),
                     ),
                     render(
                         "transactional/spf-fail.html",
+                        user=user,
                         ip=ip,
-                        mailbox_url=URL + f"/dashboard/mailbox/{mailbox.id}#spf",
+                        mailbox_url=config.URL + f"/dashboard/mailbox/{mailbox.id}#spf",
                         to_email=contact_email,
                         subject=subject,
                         time=arrow.now(),
@@ -1287,6 +1565,8 @@ def spf_pass(
             mailbox.email,
             contact_email,
         )
+        if strict:
+            return False
 
     return True
 
@@ -1295,11 +1575,12 @@ def spf_pass(
 @cached(cache=TTLCache(maxsize=2, ttl=20))
 def get_smtp_server():
     LOG.d("get a smtp server")
-    if POSTFIX_SUBMISSION_TLS:
-        smtp = SMTP(POSTFIX_SERVER, 587)
+    server = random.choice(config.POSTFIX_SERVERS)
+    if config.POSTFIX_SUBMISSION_TLS:
+        smtp = SMTP(server, 587)
         smtp.starttls()
     else:
-        smtp = SMTP(POSTFIX_SERVER, POSTFIX_PORT)
+        smtp = SMTP(server, config.POSTFIX_PORT)
 
     return smtp
 
@@ -1313,17 +1594,18 @@ def get_queue_id(msg: Message) -> Optional[str]:
 
     received_header = str(msg[headers.RECEIVED])
     if not received_header:
-        return
+        return None
 
     # received_header looks like 'from mail-wr1-x434.google.com (mail-wr1-x434.google.com [IPv6:2a00:1450:4864:20::434])\r\n\t(using TLSv1.3 with cipher TLS_AES_128_GCM_SHA256 (128/128 bits))\r\n\t(No client certificate requested)\r\n\tby mx1.simplelogin.co (Postfix) with ESMTPS id 4FxQmw1DXdz2vK2\r\n\tfor <jglfdjgld@alias.com>; Fri,  4 Jun 2021 14:55:43 +0000 (UTC)'
-    search_result = re.search("with ESMTPS id [0-9a-zA-Z]{1,}", received_header)
-    if not search_result:
-        return
-
-    # the "with ESMTPS id 4FxQmw1DXdz2vK2" part
-    with_esmtps = received_header[search_result.start() : search_result.end()]
-
-    return with_esmtps[len("with ESMTPS id ") :]
+    search_result = re.search(r"with E?SMTP[AS]? id ([0-9a-zA-Z]{1,})", received_header)
+    if search_result:
+        return search_result.group(1)
+    search_result = re.search(
+        r"\(Postfix\)\r\n\tid ([a-zA-Z0-9]{1,});", received_header
+    )
+    if search_result:
+        return search_result.group(1)
+    return None
 
 
 def should_ignore_bounce(mail_from: str) -> bool:
@@ -1371,12 +1653,12 @@ def save_email_for_debugging(msg: Message, file_name_prefix=None) -> str:
     """Save email for debugging to temporary location
     Return the file path
     """
-    if TEMP_DIR:
+    if config.TEMP_DIR:
         file_name = str(uuid.uuid4()) + ".eml"
         if file_name_prefix:
             file_name = "{}-{}".format(file_name_prefix, file_name)
 
-        with open(os.path.join(TEMP_DIR, file_name), "wb") as f:
+        with open(os.path.join(config.TEMP_DIR, file_name), "wb") as f:
             f.write(msg.as_bytes())
 
         LOG.d("email saved to %s", file_name)
@@ -1389,12 +1671,12 @@ def save_envelope_for_debugging(envelope: Envelope, file_name_prefix=None) -> st
     """Save envelope for debugging to temporary location
     Return the file path
     """
-    if TEMP_DIR:
+    if config.TEMP_DIR:
         file_name = str(uuid.uuid4()) + ".eml"
         if file_name_prefix:
             file_name = "{}-{}".format(file_name_prefix, file_name)
 
-        with open(os.path.join(TEMP_DIR, file_name), "wb") as f:
+        with open(os.path.join(config.TEMP_DIR, file_name), "wb") as f:
             f.write(envelope.original_content)
 
         LOG.d("envelope saved to %s", file_name)
@@ -1413,32 +1695,55 @@ def generate_verp_email(
     # Time is in minutes granularity and start counting on 2022-01-01 to reduce bytes to represent time
     data = [
         verp_type.value,
-        object_id,
+        object_id or 0,
         int((time.time() - VERP_TIME_START) / 60),
     ]
     json_payload = json.dumps(data).encode("utf-8")
     # Signing without itsdangereous because it uses base64 that includes +/= symbols and lower and upper case letters.
     # We need to encode in base32
     payload_hmac = hmac.new(
-        VERP_EMAIL_SECRET.encode("utf-8"), json_payload, VERP_HMAC_ALGO
+        config.VERP_EMAIL_SECRET.encode("utf-8"), json_payload, VERP_HMAC_ALGO
     ).digest()[:8]
     encoded_payload = base64.b32encode(json_payload).rstrip(b"=").decode("utf-8")
     encoded_signature = base64.b32encode(payload_hmac).rstrip(b"=").decode("utf-8")
     return "{}.{}.{}@{}".format(
-        VERP_PREFIX, encoded_payload, encoded_signature, sender_domain or EMAIL_DOMAIN
+        config.VERP_PREFIX,
+        encoded_payload,
+        encoded_signature,
+        sender_domain or config.EMAIL_DOMAIN,
     ).lower()
 
 
-def get_verp_info_from_email(email: str) -> Optional[Tuple[VerpType, int]]:
-    """This method processes the email address, checks if it's a signed verp email generated by us to receive bounces
-    and extracts the type of verp email and associated email log id/transactional email id stored as object_id
+def commit_transactional_verp_email(to_email: str, sender_domain: str) -> str:
+    """Record a transactional email to `to_email`, commit, and return its VERP envelope sender.
+
+    The commit covers everything pending in the session, not only the new row,
+    whether or not transactional emails are stored. Call it right before
+    sl_sendmail so the DB connection is not held "idle in transaction" during the
+    SMTP round trip. ORM objects are expired by the commit, so read what the send
+    needs before calling this.
+    """
+    transactional_email = TransactionalEmail.create(email=to_email)
+    # assign transactional_email.id (no-op when transactional emails are not stored)
+    Session.flush()
+    verp_email = generate_verp_email(
+        VerpType.transactional, transactional_email.id, sender_domain
+    )
+    Session.commit()
+    return verp_email
+
+
+def _decode_verp_payload(email: str) -> Optional[list]:
+    """The signed payload of a verp address we generated, freshness aside.
+    Returns [verp type, object_id, creation time in minutes] or None if the
+    address is not one of ours.
     """
     idx = email.find("@")
     if idx == -1:
         return None
     username = email[:idx]
     fields = username.split(".")
-    if len(fields) != 3 or fields[0] != VERP_PREFIX:
+    if len(fields) != 3 or fields[0] != config.VERP_PREFIX:
         return None
     try:
         padding = (8 - (len(fields[1]) % 8)) % 8
@@ -1450,7 +1755,7 @@ def get_verp_info_from_email(email: str) -> Optional[Tuple[VerpType, int]]:
     except binascii.Error:
         return None
     expected_signature = hmac.new(
-        VERP_EMAIL_SECRET.encode("utf-8"), payload, VERP_HMAC_ALGO
+        config.VERP_EMAIL_SECRET.encode("utf-8"), payload, VERP_HMAC_ALGO
     ).digest()[:8]
     if expected_signature != signature:
         return None
@@ -1458,6 +1763,49 @@ def get_verp_info_from_email(email: str) -> Optional[Tuple[VerpType, int]]:
     # verp type, object_id, time
     if len(data) != 3:
         return None
-    if data[2] > (time.time() + VERP_MESSAGE_LIFETIME - VERP_TIME_START) / 60:
+
+    return data
+
+
+def _is_expired_verp_payload(data: list) -> bool:
+    """Whether the address is too old to still speak for the object it points
+    at. The lifetime dwarfs any clock difference between the host that
+    generated the address and this one, so no skew margin is needed.
+    """
+    now_minutes = (time.time() - VERP_TIME_START) / 60
+    return data[2] < now_minutes - config.VERP_MESSAGE_LIFETIME / 60
+
+
+def get_verp_info_from_email(email: str) -> Optional[Tuple[VerpType, int]]:
+    """This method processes the email address, checks if it's a signed verp email generated by us to receive bounces
+    and extracts the type of verp email and associated email log id/transactional email id stored as object_id
+    """
+    data = _decode_verp_payload(email)
+    if data is None:
         return None
+
+    if _is_expired_verp_payload(data):
+        # grep this to size the bounces we are dropping for being too late
+        LOG.i("Expired VERP address %s", email)
+        return None
+
     return VerpType(data[0]), data[1]
+
+
+def is_expired_verp_address(email: str) -> bool:
+    """Whether the address is one of ours but past its lifetime.
+    Lets the caller discard the message quietly instead of treating an address
+    we issued as an unknown recipient.
+    """
+    data = _decode_verp_payload(email)
+    return data is not None and _is_expired_verp_payload(data)
+
+
+def sl_formataddr(name_address_tuple: Tuple[str, str]):
+    """Same as formataddr but use utf-8 encoding by default and always return str (and never Header)"""
+    name, addr = name_address_tuple
+    # a line break in the name would inject a header in the generated message
+    if name:
+        name = sanitize_header_value(name)
+    # formataddr can return Header, make sure to convert to str
+    return str(formataddr((name, Header(addr, "utf-8"))))

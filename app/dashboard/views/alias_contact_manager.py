@@ -1,22 +1,21 @@
 from dataclasses import dataclass
-from operator import or_
+from typing import Optional
 
 from flask import render_template, request, redirect, flash
 from flask import url_for
 from flask_login import login_required, current_user
 from flask_wtf import FlaskForm
-from sqlalchemy import and_, func, case
+from sqlalchemy import and_, func, case, or_
 from wtforms import StringField, validators, ValidationError
 
 # Need to import directly from config to allow modification from the tests
-from app import config
+from app import config, parallel_limiter, contact_utils
+from app.alias_audit_log_utils import emit_alias_audit_log, AliasAuditLogAction
+from app.contact_utils import ContactCreateError
 from app.dashboard.base import dashboard_bp
 from app.db import Session
-from app.email_utils import (
-    is_valid_email,
-    generate_reply_email,
-    parse_full_address,
-)
+from app.email_validation import is_valid_email
+from app.extensions import limiter
 from app.errors import (
     CannotCreateContactForReverseAlias,
     ErrContactErrorUpgradeNeeded,
@@ -24,8 +23,8 @@ from app.errors import (
     ErrContactAlreadyExists,
 )
 from app.log import LOG
-from app.models import Alias, Contact, EmailLog, User
-from app.utils import sanitize_email
+from app.models import Alias, Contact, EmailLog
+from app.utils import CSRFValidationForm
 
 
 def email_validator():
@@ -51,15 +50,7 @@ def email_validator():
     return _check
 
 
-def user_can_create_contacts(user: User) -> bool:
-    if user.is_premium():
-        return True
-    if user.flags & User.FLAG_FREE_DISABLE_CREATE_ALIAS == 0:
-        return True
-    return not config.DISABLE_CREATE_CONTACTS_FOR_FREE_USERS
-
-
-def create_contact(user: User, alias: Alias, contact_address: str) -> Contact:
+def create_contact(alias: Alias, contact_address: str) -> Contact:
     """
     Create a contact for a user. Can be restricted for new free users by enabling DISABLE_CREATE_CONTACTS_FOR_FREE_USERS.
     Can throw exceptions:
@@ -69,37 +60,23 @@ def create_contact(user: User, alias: Alias, contact_address: str) -> Contact:
     """
     if not contact_address:
         raise ErrAddressInvalid("Empty address")
-    try:
-        contact_name, contact_email = parse_full_address(contact_address)
-    except ValueError:
+    output = contact_utils.create_contact(email=contact_address, alias=alias)
+    if output.error == ContactCreateError.InvalidEmail:
         raise ErrAddressInvalid(contact_address)
-
-    contact_email = sanitize_email(contact_email)
-    if not is_valid_email(contact_email):
-        raise ErrAddressInvalid(contact_email)
-
-    contact = Contact.get_by(alias_id=alias.id, website_email=contact_email)
-    if contact:
-        raise ErrContactAlreadyExists(contact)
-
-    if not user_can_create_contacts(user):
+    elif output.error == ContactCreateError.NotAllowed:
         raise ErrContactErrorUpgradeNeeded()
+    elif output.error is not None:
+        raise ErrAddressInvalid("Invalid address")
+    elif not output.created:
+        raise ErrContactAlreadyExists(output.contact)
 
-    contact = Contact.create(
-        user_id=alias.user_id,
-        alias_id=alias.id,
-        website_email=contact_email,
-        name=contact_name,
-        reply_email=generate_reply_email(contact_email, user),
-    )
-
+    contact = output.contact
     LOG.d(
         "create reverse-alias for %s %s, reverse alias:%s",
         contact_address,
         alias,
         contact.reply_email,
     )
-    Session.commit()
 
     return contact
 
@@ -124,75 +101,62 @@ def get_contact_infos(
     alias: Alias, page=0, contact_id=None, query: str = ""
 ) -> [ContactInfo]:
     """if contact_id is set, only return the contact info for this contact"""
-    sub = (
-        Session.query(
-            Contact.id,
-            func.sum(case([(EmailLog.is_reply, 1)], else_=0)).label("nb_reply"),
-            func.sum(
-                case(
-                    [
-                        (
-                            and_(
-                                EmailLog.is_reply.is_(False),
-                                EmailLog.blocked.is_(False),
-                            ),
-                            1,
-                        )
-                    ],
-                    else_=0,
-                )
-            ).label("nb_forward"),
-            func.max(EmailLog.created_at).label("max_email_log_created_at"),
-        )
-        .join(
-            EmailLog,
-            EmailLog.contact_id == Contact.id,
-            isouter=True,
-        )
-        .filter(Contact.alias_id == alias.id)
-        .group_by(Contact.id)
-        .subquery()
-    )
-
-    q = (
-        Session.query(
-            Contact,
-            EmailLog,
-            sub.c.nb_reply,
-            sub.c.nb_forward,
-        )
-        .join(
-            EmailLog,
-            EmailLog.contact_id == Contact.id,
-            isouter=True,
-        )
-        .filter(Contact.alias_id == alias.id)
-        .filter(Contact.id == sub.c.id)
-        .filter(
-            or_(
-                EmailLog.created_at == sub.c.max_email_log_created_at,
-                # no email log yet for this contact
-                sub.c.max_email_log_created_at.is_(None),
-            )
-        )
-    )
-
+    # Narrow down the contacts first, so email_log is only summed for them.
+    # EmailLog.alias_id is deliberately not used in the joins below: the column
+    # is nullable and was never reliably backfilled, so old rows may be NULL.
+    matched_filter = Session.query(Contact.id).filter(Contact.alias_id == alias.id)
     if query:
-        q = q.filter(
+        matched_filter = matched_filter.filter(
             or_(
                 Contact.website_email.ilike(f"%{query}%"),
                 Contact.name.ilike(f"%{query}%"),
             )
         )
-
     if contact_id:
-        q = q.filter(Contact.id == contact_id)
+        matched_filter = matched_filter.filter(Contact.id == contact_id)
+    matched = matched_filter.subquery()
+
+    stats = (
+        Session.query(
+            matched.c.id,
+            func.sum(case((EmailLog.is_reply, 1), else_=0)).label("nb_reply"),
+            func.sum(
+                case(
+                    (
+                        and_(
+                            EmailLog.is_reply.is_(False),
+                            EmailLog.blocked.is_(False),
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("nb_forward"),
+            func.max(EmailLog.created_at).label("max_email_log_created_at"),
+        )
+        .select_from(matched)
+        .join(EmailLog, EmailLog.contact_id == matched.c.id, isouter=True)
+        .group_by(matched.c.id)
+        .subquery()
+    )
+
+    q = (
+        Session.query(Contact, EmailLog, stats.c.nb_reply, stats.c.nb_forward)
+        .join(stats, stats.c.id == Contact.id)
+        .join(
+            EmailLog,
+            and_(
+                EmailLog.contact_id == Contact.id,
+                EmailLog.created_at == stats.c.max_email_log_created_at,
+            ),
+            isouter=True,
+        )
+        .filter(Contact.alias_id == alias.id)
+    )
 
     latest_activity = case(
-        [
-            (EmailLog.created_at > Contact.created_at, EmailLog.created_at),
-            (EmailLog.created_at < Contact.created_at, Contact.created_at),
-        ],
+        (EmailLog.created_at > Contact.created_at, EmailLog.created_at),
+        (EmailLog.created_at < Contact.created_at, Contact.created_at),
         else_=Contact.created_at,
     )
     q = (
@@ -215,7 +179,7 @@ def get_contact_infos(
 
 
 def delete_contact(alias: Alias, contact_id: int):
-    contact = Contact.get(contact_id)
+    contact: Optional[Contact] = Contact.get(contact_id)
 
     if not contact:
         flash("Unknown error. Refresh the page", "warning")
@@ -223,6 +187,11 @@ def delete_contact(alias: Alias, contact_id: int):
         flash("You cannot delete reverse-alias", "warning")
     else:
         delete_contact_email = contact.website_email
+        emit_alias_audit_log(
+            alias=alias,
+            action=AliasAuditLogAction.DeleteContact,
+            message=f"Delete contact {contact_id} ({contact.email})",
+        )
         Contact.delete(contact_id)
         Session.commit()
 
@@ -231,6 +200,13 @@ def delete_contact(alias: Alias, contact_id: int):
 
 @dashboard_bp.route("/alias_contact_manager/<int:alias_id>/", methods=["GET", "POST"])
 @login_required
+@limiter.shared_limit(
+    config.CONTACT_CREATION_LIMIT,
+    scope="contact_creation",
+    key_func=lambda: f"userid:{current_user.id}",
+    exempt_when=lambda: request.form.get("form-name") != "create",
+)
+@parallel_limiter.lock(name="contact_creation")
 def alias_contact_manager(alias_id):
     highlight_contact_id = None
     if request.args.get("highlight_contact_id"):
@@ -244,7 +220,10 @@ def alias_contact_manager(alias_id):
 
     page = 0
     if request.args.get("page"):
-        page = int(request.args.get("page"))
+        try:
+            page = int(request.args.get("page"))
+        except ValueError:
+            pass
 
     query = request.args.get("query") or ""
 
@@ -258,13 +237,17 @@ def alias_contact_manager(alias_id):
         return redirect(url_for("dashboard.index"))
 
     new_contact_form = NewContactForm()
+    csrf_form = CSRFValidationForm()
 
     if request.method == "POST":
+        if not csrf_form.validate():
+            flash("Invalid request", "warning")
+            return redirect(request.url)
         if request.form.get("form-name") == "create":
             if new_contact_form.validate():
                 contact_address = new_contact_form.email.data.strip()
                 try:
-                    contact = create_contact(current_user, alias, contact_address)
+                    contact = create_contact(alias, contact_address)
                 except (
                     ErrContactErrorUpgradeNeeded,
                     ErrAddressInvalid,
@@ -301,7 +284,12 @@ def alias_contact_manager(alias_id):
 
     contact_infos = get_contact_infos(alias, page, query=query)
     last_page = len(contact_infos) < config.PAGE_LIMIT
-    nb_contact = Contact.filter(Contact.alias_id == alias.id).count()
+    # the template only checks nb_contact > PAGE_LIMIT, so no need to count further
+    nb_contact = (
+        Contact.filter(Contact.alias_id == alias.id)
+        .limit(config.PAGE_LIMIT + 1)
+        .count()
+    )
 
     # if highlighted contact isn't included, fetch it
     # make sure highlighted contact is at array start
@@ -322,5 +310,6 @@ def alias_contact_manager(alias_id):
         last_page=last_page,
         query=query,
         nb_contact=nb_contact,
-        can_create_contacts=user_can_create_contacts(current_user),
+        can_create_contacts=current_user.can_create_contacts(),
+        csrf_form=csrf_form,
     )
