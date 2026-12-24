@@ -42,9 +42,11 @@ class UnsubscribeLink:
 class UnsubscribeEncoder:
     @staticmethod
     def encode(
-        action: UnsubscribeAction, data: Union[int, UnsubscribeOriginalData]
+        action: UnsubscribeAction,
+        data: Union[int, UnsubscribeOriginalData],
+        force_web: bool = False,
     ) -> UnsubscribeLink:
-        if config.UNSUBSCRIBER:
+        if config.UNSUBSCRIBER and not force_web:
             return UnsubscribeLink(UnsubscribeEncoder.encode_mailto(action, data), True)
         return UnsubscribeLink(UnsubscribeEncoder.encode_url(action, data), False)
 
@@ -52,9 +54,8 @@ class UnsubscribeEncoder:
     def encode_subject(
         cls, action: UnsubscribeAction, data: Union[int, UnsubscribeOriginalData]
     ) -> str:
-        if (
-            action != UnsubscribeAction.OriginalUnsubscribeMailto
-            and type(data) is not int
+        if action != UnsubscribeAction.OriginalUnsubscribeMailto and not isinstance(
+            data, int
         ):
             raise ValueError(f"Data has to be an int for an action of type {action}")
         if action == UnsubscribeAction.OriginalUnsubscribeMailto:
@@ -72,8 +73,8 @@ class UnsubscribeEncoder:
         )
         signed_data = cls._get_signer().sign(serialized_data).decode("utf-8")
         encoded_request = f"{UNSUB_PREFIX}.{signed_data}"
-        if len(encoded_request) > 256:
-            LOG.e("Encoded request is longer than 256 chars")
+        if len(encoded_request) > 512:
+            LOG.w("Encoded request is longer than 512 chars")
         return encoded_request
 
     @staticmethod
@@ -96,7 +97,7 @@ class UnsubscribeEncoder:
             UnsubscribeAction.OriginalUnsubscribeMailto,
         ):
             encoded = UnsubscribeEncoder.encode_subject(action, data)
-            return f"{config.URL}/dashboard/unsubscribe/encoded?data={encoded}"
+            return f"{config.URL}/dashboard/unsubscribe/encoded/{encoded}"
 
     @staticmethod
     def _get_signer() -> itsdangerous.Signer:
@@ -107,27 +108,7 @@ class UnsubscribeEncoder:
     @classmethod
     def decode_subject(cls, data: str) -> Optional[UnsubscribeData]:
         if data.find(UNSUB_PREFIX) == -1:
-            try:
-                # subject has the format {alias.id}=
-                if data.endswith("="):
-                    alias_id = int(data[:-1])
-                    return UnsubscribeData(UnsubscribeAction.DisableAlias, alias_id)
-                # {contact.id}_
-                elif data.endswith("_"):
-                    contact_id = int(data[:-1])
-                    return UnsubscribeData(UnsubscribeAction.DisableContact, contact_id)
-                # {user.id}*
-                elif data.endswith("*"):
-                    user_id = int(data[:-1])
-                    return UnsubscribeData(
-                        UnsubscribeAction.UnsubscribeNewsletter, user_id
-                    )
-                else:
-                    # some email providers might strip off the = suffix
-                    alias_id = int(data)
-                    return UnsubscribeData(UnsubscribeAction.DisableAlias, alias_id)
-            except ValueError:
-                return None
+            return None
 
         signer = cls._get_signer()
         try:

@@ -22,10 +22,9 @@
 
         <div class="alert alert-danger" role="alert">This feature is only available in premium plan.</div>
       {% endif %}
-      <div class="alert alert-primary collapse {% if mailboxes|length == 1 %} show{% endif %}"
-           id="howtouse"
-           role="alert">
-        A <em>mailbox</em> is just another personal email address. When creating a new alias, you could choose the
+      <div class="alert alert-primary collapse {% if mailboxes|length == 1 %}show{% endif %}" id="howtouse" role="alert">
+        A <em>mailbox</em> is just another personal email address. When creating a new alias, you could choose
+        the
         mailbox that <em>owns</em> this alias, i.e:
         <br />
         - all emails sent to this alias will be forwarded to this mailbox
@@ -47,6 +46,12 @@
               <div class="card-body">
                 <h5 class="card-title">
                   {{ mailbox.email }}
+                  {% if mailbox.is_admin_disabled() %}
+
+                    <span class="badge badge-danger"
+                          data-toggle="tooltip"
+                          data-original-title="This mailbox has been disabled by administrators">Disabled by admin</span>
+                  {% endif %}
                   {% if mailbox.verified %}
 
                     <span class="cursor"
@@ -78,7 +83,10 @@
                   <span class="font-weight-bold">{{ mailbox.nb_alias() }}</span> aliases.
                   <br />
                 </h6>
-                <a href="{{ url_for('dashboard.mailbox_detail_route', mailbox_id=mailbox.id) }}">Edit ➡</a>
+                {% if not mailbox.is_admin_disabled() %}
+                  <a href="{{ url_for('dashboard.mailbox_detail_route', mailbox_id=mailbox.id) }}">Edit
+                  ➡</a>
+                {% endif %}
               </div>
               <div class="card-footer p-0">
                 <div class="row">
@@ -86,23 +94,31 @@
 
                     <div class="col">
                       <form method="post">
+                        {{ csrf_form.csrf_token }}
                         <input type="hidden" name="form-name" value="set-default">
                         <input type="hidden" class="mailbox" value="{{ mailbox.email }}">
-                        <input type="hidden" name="mailbox-id" value="{{ mailbox.id }}">
-                        <button class="card-link btn btn-link {% if mailbox.id == current_user.default_mailbox_id %} disabled{% endif %}">
-                          Set As Default Mailbox
-                        </button>
+                        <input type="hidden" name="mailbox_id" value="{{ mailbox.id }}">
+                        <button class="card-link btn btn-link {% if mailbox.id == current_user.default_mailbox_id or mailbox.is_admin_disabled() %}disabled{% endif %}">Set As Default Mailbox</button>
                       </form>
                     </div>
                   {% endif %}
                   <div class="col">
                     <form method="post">
+                      {{ delete_mailbox_form.csrf_token }}
                       <input type="hidden" name="form-name" value="delete">
                       <input type="hidden" class="mailbox" value="{{ mailbox.email }}">
-                      <input type="hidden" name="mailbox-id" value="{{ mailbox.id }}">
-                      <span class="card-link btn btn-link text-danger float-right delete-mailbox {% if mailbox.id == current_user.default_mailbox_id %} disabled{% endif %}">
-                        Delete
-                      </span>
+                      <input type="hidden" name="mailbox_id" value="{{ mailbox.id }}">
+                      <select hidden name="transfer_mailbox_id" value="">
+                        <option value="-1">Delete my aliases</option>
+                        {% for mailbox_opt in mailboxes %}
+
+                          {% if mailbox_opt.verified and mailbox_opt.id != mailbox.id %}
+
+                            <option value="{{ mailbox_opt.id }}">{{ mailbox_opt.email }}</option>
+                          {% endif %}
+                        {% endfor %}
+                      </select>
+                      <span class="card-link btn btn-link text-danger float-right delete-mailbox {% if mailbox.id == current_user.default_mailbox_id or mailbox.is_admin_disabled() %}disabled{% endif %}">Delete</span>
                     </form>
                   </div>
                 </div>
@@ -126,31 +142,39 @@
 {% block script %}
 
   <script>
-    $(".delete-mailbox").on("click", function (e) {
-      let mailbox = $(this).parent().find(".mailbox").val();
+        $(".delete-mailbox").on("click", function (e) {
+            let mailbox = $(this).parent().find(".mailbox").val();
 
-      let that = $(this);
-      let message = `All aliases owned by this mailbox <b>${mailbox}</b> will be also deleted, ` +
-        " please confirm.";
+            let new_mailboxes = $(this).parent().find("select[name='transfer_mailbox_id']").find("option")
+            let inputOptions = new_mailboxes.map((index, option) => { return {["value"]: option.value, ["text"]: option.text}}).toArray()
 
-      bootbox.confirm({
-        message: message,
-        buttons: {
-          confirm: {
-            label: 'Yes, delete it',
-            className: 'btn-danger'
-          },
-          cancel: {
-            label: 'Cancel',
-            className: 'btn-outline-primary'
-          }
-        },
-        callback: function (result) {
-          if (result) {
-            that.closest("form").submit();
-          }
-        }
-      })
-    });
+            let that = $(this);
+            let message = `Depending on your alias deletion setting, all aliases owned by the mailbox <b>${mailbox}</b> will be either immediately deleted or moved to the trash.<br>` +
+                "You can choose to transfer them to a different mailbox:<br><br>";
+
+            bootbox.prompt({
+                title: '<b>Delete Mailbox</b>',
+                message: message,
+                value: ["-1"],
+                inputType: 'select',
+                inputOptions: inputOptions,
+                buttons: {
+                    confirm: {
+                        label: 'Yes, delete it',
+                        className: 'btn-danger'
+                    },
+                    cancel: {
+                        label: 'Cancel',
+                        className: 'btn-outline-primary mr-auto'
+                    }
+                },
+                callback: function (result) {
+                    if (result) {
+                        that.closest("form").find("select[name='transfer_mailbox_id']").val(result)
+                        that.closest("form").submit();
+                    }
+                }
+            })
+        });
   </script>
 {% endblock %}

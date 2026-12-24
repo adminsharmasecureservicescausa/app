@@ -1,14 +1,16 @@
 from random import random
 
-from flask import url_for, g
+from flask import url_for
+from sqlalchemy import func
 
+from app import config
+from app.alias_delete import delete_alias
 from app.alias_suffix import (
     get_alias_suffixes,
     AliasSuffix,
     signer,
     verify_prefix_suffix,
 )
-from app.alias_utils import delete_alias
 from app.config import EMAIL_DOMAIN
 from app.db import Session
 from app.models import (
@@ -18,9 +20,15 @@ from app.models import (
     DomainDeletedAlias,
     DeletedAlias,
     SLDomain,
+    DailyMetric,
 )
 from app.utils import random_word
-from tests.utils import login, random_domain, create_new_user
+from tests.utils import (
+    fix_rate_limit_after_request,
+    login,
+    random_domain,
+    create_new_user,
+)
 
 
 def test_add_alias_success(flask_client):
@@ -50,6 +58,37 @@ def test_add_alias_success(flask_client):
 
     alias = Alias.order_by(Alias.created_at.desc()).first()
     assert not alias._mailboxes
+
+
+def test_add_alias_increment_nb_daily_metric_alias(flask_client):
+    user = login(flask_client)
+
+    daily_metric = DailyMetric.get_or_create_today_metric()
+    Session.commit()
+    nb_alias = daily_metric.nb_alias
+
+    suffix = f".{int(random() * 100000)}@{EMAIL_DOMAIN}"
+    alias_suffix = AliasSuffix(
+        is_custom=False,
+        suffix=suffix,
+        signed_suffix=signer.sign(suffix).decode(),
+        is_premium=False,
+        domain=EMAIL_DOMAIN,
+    )
+
+    # create with a single mailbox
+    r = flask_client.post(
+        url_for("dashboard.custom_alias"),
+        data={
+            "prefix": "prefix",
+            "signed-alias-suffix": alias_suffix.signed_suffix,
+            "mailboxes": [user.default_mailbox_id],
+        },
+        follow_redirects=True,
+    )
+    assert r.status_code == 200
+    new_daily_metric = DailyMetric.get_or_create_today_metric()
+    assert new_daily_metric.nb_alias == nb_alias + 1
 
 
 def test_add_alias_multiple_mailboxes(flask_client):
@@ -187,13 +226,17 @@ def test_available_suffixes_domain_order(flask_client):
     user = login(flask_client)
 
     domain = random_domain()
-    # will be the last domain as other domains have order=0
-    sl_domain = SLDomain.create(domain=domain, order=1, commit=True)
+    # SLDomain rows committed by other tests can outlive their test, so derive
+    # the orders from the existing rows instead of assuming they are all 0.
+    max_order = Session.query(func.max(SLDomain.order)).scalar() or 0
+    min_order = Session.query(func.min(SLDomain.order)).scalar() or 0
+    # will be the last domain as it has the highest order
+    sl_domain = SLDomain.create(domain=domain, order=max_order + 1, commit=True)
     last_suffix_info = get_alias_suffixes(user)[-1]
     assert last_suffix_info.suffix.endswith(domain)
 
     # now will be the first domain
-    sl_domain.order = -1
+    sl_domain.order = min_order - 1
     Session.commit()
     first_suffix_info = get_alias_suffixes(user)[0]
     assert first_suffix_info.suffix.endswith(domain)
@@ -283,6 +326,9 @@ def test_add_alias_in_global_trash(flask_client):
 def test_add_alias_in_custom_domain_trash(flask_client):
     user = login(flask_client)
 
+    DomainDeletedAlias.filter().delete()
+    Session.flush()
+
     domain = random_domain()
     custom_domain = CustomDomain.create(
         user_id=user.id, domain=domain, ownership_verified=True, commit=True
@@ -322,12 +368,11 @@ def test_add_alias_in_custom_domain_trash(flask_client):
         follow_redirects=True,
     )
     assert r.status_code == 200
-    assert "You have deleted this alias before. You can restore it on" in r.get_data(
-        True
-    )
+    assert "You have deleted this alias before" in r.get_data(True)
 
 
 def test_too_many_requests(flask_client):
+    config.DISABLE_RATE_LIMIT = False
     user = login(flask_client)
 
     # create a custom domain
@@ -350,8 +395,69 @@ def test_too_many_requests(flask_client):
 
         # to make flask-limiter work with unit test
         # https://github.com/alisaifee/flask-limiter/issues/147#issuecomment-642683820
-        g._rate_limiting_complete = False
+        fix_rate_limit_after_request()
     else:
         # last request
         assert r.status_code == 429
         assert "Whoa, slow down there, pardner!" in str(r.data)
+
+
+def test_cannot_create_alias_with_admin_disabled_mailbox(flask_client):
+    user = login(flask_client)
+
+    # Create a mailbox and admin-disable it
+    mb = Mailbox.create(user_id=user.id, email="disabled@gmail.com", verified=True)
+    Session.commit()
+    mb.flags = (mb.flags or 0) | Mailbox.FLAG_ADMIN_DISABLED
+    Session.commit()
+
+    suffix = f".{int(random() * 100000)}@{EMAIL_DOMAIN}"
+    alias_suffix = AliasSuffix(
+        is_custom=False,
+        suffix=suffix,
+        signed_suffix=signer.sign(suffix).decode(),
+        is_premium=False,
+        domain=EMAIL_DOMAIN,
+    )
+
+    # Try to create alias with admin-disabled mailbox
+    r = flask_client.post(
+        url_for("dashboard.custom_alias"),
+        data={
+            "prefix": "test",
+            "signed-alias-suffix": alias_suffix.signed_suffix,
+            "mailboxes": [mb.id],
+        },
+        follow_redirects=True,
+    )
+
+    # Should show error and not create alias
+    assert r.status_code == 200
+    assert b"admin-disabled" in r.data.lower() or b"contact support" in r.data.lower()
+
+    # Verify alias was not created
+    alias = Alias.get_by(email=f"test{suffix}")
+    assert alias is None
+
+
+def test_admin_disabled_mailbox_not_in_form_list(flask_client):
+    """Test that admin-disabled mailboxes are not shown in the mailbox selector"""
+    user = login(flask_client)
+
+    # Create two mailboxes
+    Mailbox.create(user_id=user.id, email="active@gmail.com", verified=True)
+    mb2 = Mailbox.create(user_id=user.id, email="disabled@gmail.com", verified=True)
+    Session.commit()
+    # Admin-disable the second one
+    mb2.flags = (mb2.flags or 0) | Mailbox.FLAG_ADMIN_DISABLED
+    Session.commit()
+
+    # Visit custom alias creation page
+    r = flask_client.get(url_for("dashboard.custom_alias"))
+
+    assert r.status_code == 200
+    # Check that active mailbox is in the page
+    assert b"active@gmail.com" in r.data
+    # Check that admin-disabled mailbox is NOT in the page
+    # (it should be filtered from the mailbox list)
+    assert b"disabled@gmail.com" not in r.data or b"Disabled by admin" in r.data

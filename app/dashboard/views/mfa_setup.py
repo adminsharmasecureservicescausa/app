@@ -8,6 +8,8 @@ from app.dashboard.base import dashboard_bp
 from app.dashboard.views.enter_sudo import sudo_required
 from app.db import Session
 from app.log import LOG
+from app.models import MfaBrowser, RecoveryCode
+from app.user_settings import regenerate_user_alternative_id
 
 
 class OtpTokenForm(FlaskForm):
@@ -37,10 +39,15 @@ def mfa_setup():
         if totp.verify(token) and current_user.last_otp != token:
             current_user.enable_otp = True
             current_user.last_otp = token
+            regenerate_user_alternative_id(current_user)
+            # Revoke all trusted browser sessions to prevent MFA bypass
+            MfaBrowser.filter_by(user_id=current_user.id).delete()
             Session.commit()
             flash("MFA has been activated", "success")
-
-            return redirect(url_for("dashboard.recovery_code_route"))
+            recovery_codes = RecoveryCode.generate(current_user)
+            return render_template(
+                "dashboard/recovery_code.html", recovery_codes=recovery_codes
+            )
         else:
             flash("Incorrect token", "warning")
 

@@ -1,9 +1,9 @@
 from __future__ import annotations
 from typing import Dict, Optional
 
-import newrelic.agent
-
+from app import metrics
 from app.email import headers
+from app.log import LOG
 from app.models import EnumE, Phase
 from email.message import Message
 
@@ -55,6 +55,7 @@ class SpamdResult:
         self.phase: Phase = phase
         self.dmarc: DmarcCheckResult = DmarcCheckResult.not_available
         self.spf: SPFCheckResult = SPFCheckResult.not_available
+        self.rspamd_score = -1
 
     def set_dmarc_result(self, dmarc_result: DmarcCheckResult):
         self.dmarc = dmarc_result
@@ -85,6 +86,7 @@ class SpamdResult:
         spam_entries = [
             entry.strip() for entry in str(spam_result_header[-1]).split("\n")
         ]
+
         for entry_pos in range(len(spam_entries)):
             sep = spam_entries[entry_pos].find("(")
             if sep > -1:
@@ -101,6 +103,17 @@ class SpamdResult:
                 spamd_result.set_spf_result(spf_result)
                 break
 
+        # parse the rspamd score
+        try:
+            score_line = spam_entries[0]  # e.g. "default: False [2.30 / 13.00];"
+            spamd_result.rspamd_score = float(
+                score_line[(score_line.find("[") + 1) : score_line.find("]")]
+                .split("/")[0]
+                .strip()
+            )
+        except (IndexError, ValueError):
+            LOG.e("cannot parse rspamd score")
+
         cls._store_in_message(spamd_result, msg)
         return spamd_result
 
@@ -116,6 +129,9 @@ class SpamdResult:
     def send_to_new_relic(cls, msg: Message):
         check = cls._get_from_message(msg)
         if check:
-            newrelic.agent.record_custom_event("SpamdCheck", check.event_data())
+            metrics.record_event("SpamdCheck", check.event_data())
         else:
-            newrelic.agent.record_custom_event("SpamdCheck", {"header": "missing"})
+            # Same keys as event_data(): the Prometheus counter has fixed labels.
+            metrics.record_event(
+                "SpamdCheck", {"header": "missing", "dmarc": "", "spf": "", "phase": ""}
+            )
