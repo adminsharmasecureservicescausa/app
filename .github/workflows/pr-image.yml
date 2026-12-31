@@ -12,10 +12,7 @@ name: Build PR image
 #
 # PRs from forks are skipped: GitHub does not expose secrets to them.
 
-on:
-  pull_request:
-    types: [labeled]
-
+on: workflow_dispatch
 permissions:
   contents: read
   # to remove the label once done
