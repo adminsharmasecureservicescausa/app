@@ -1,13 +1,6 @@
 name: SimpleLogin actions
 
-on:
-  push:
-    branches:
-      - master
-    tags:
-      - v*
-  pull_request:
-
+on: workflow_dispatch
 env:
   CMAKE_POLICY_VERSION_MINIMUM: 3.5
   UV_VERSION: 0.10.12
